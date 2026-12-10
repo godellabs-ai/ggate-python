@@ -13,7 +13,7 @@ from .core.decision import (
 from .core.event import Attachment, event_context, session
 from .exceptions import GgateAgentContainedError, GgateBlockedError, GgateError, GgateTransportError
 
-__version__ = "0.5.0"
+__version__ = "0.6.0"
 
 
 def instrument(framework: str, **kwargs):
