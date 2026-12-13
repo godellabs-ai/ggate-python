@@ -111,7 +111,7 @@ With the Console stack running:
 
 ## 7. What To Automate In CI
 
-- Unit tests on Python 3.10 through current supported Python.
+- Unit tests on Python 3.11 through current supported Python.
 - Contract test of emitted `scan_text` events against the Console's event crates (the Rust crates
   are the wire-shape source of truth).
 - Stub-Console HTTP integration test.

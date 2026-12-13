@@ -92,7 +92,7 @@ python -m pip install "ggate @ git+https://github.com/godellabs-ai/ggate-python.
 
 The core package has no dependencies. Framework adapters import the framework you already use;
 extras are available if you want pip to pull one in (`ggate[openai]`, `ggate[langchain]`,
-`ggate[all]`, …). Python 3.10+.
+`ggate[all]`, …). Python 3.11+.
 
 ## Quickstart
 

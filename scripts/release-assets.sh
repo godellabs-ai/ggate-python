@@ -86,17 +86,23 @@ infer_repo() {
   fi
 }
 
+# Keep in step with requires-python in pyproject.toml.
+python_supported() {
+  "$1" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)' >/dev/null 2>&1
+}
+
 find_python() {
   local candidate
   for candidate in "$ROOT/.venv/bin/python" python3 python; do
     if [ -x "$candidate" ] || command -v "$candidate" >/dev/null 2>&1; then
-      if "$candidate" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)' >/dev/null 2>&1; then
-        printf '%s\n' "$candidate"
+      if python_supported "$candidate"; then
+        # An absolute path: uv reads a bare "python3" as a version request and may pick another interpreter.
+        "$candidate" -c 'import sys; print(sys.executable)'
         return 0
       fi
     fi
   done
-  die "Python >= 3.10 is required"
+  die "Python >= 3.11 is required"
 }
 
 sha256_entries() {
@@ -210,7 +216,7 @@ run_tests() {
   TEST_GGATE_HOME="$(mktemp -d "${TMPDIR:-/tmp}/ggate-python-test-home-XXXXXX")"
 
   log "Running pytest suite"
-  if [ -n "${VIRTUAL_ENV:-}" ] && "$VIRTUAL_ENV/bin/python" -m pytest --version >/dev/null 2>&1; then
+  if [ -n "${VIRTUAL_ENV:-}" ] && python_supported "$VIRTUAL_ENV/bin/python" && "$VIRTUAL_ENV/bin/python" -m pytest --version >/dev/null 2>&1; then
     (
       cd "$ROOT"
       unset GGATE_CONFIG GGATE_CONSOLE_URL GGATE_API_KEY
@@ -219,7 +225,7 @@ run_tests() {
     return 0
   fi
 
-  if [ -x "$ROOT/.venv/bin/python" ] && "$ROOT/.venv/bin/python" -m pytest --version >/dev/null 2>&1; then
+  if [ -x "$ROOT/.venv/bin/python" ] && python_supported "$ROOT/.venv/bin/python" && "$ROOT/.venv/bin/python" -m pytest --version >/dev/null 2>&1; then
     (
       cd "$ROOT"
       unset GGATE_CONFIG GGATE_CONSOLE_URL GGATE_API_KEY
@@ -249,7 +255,7 @@ PY
     (
       cd "$ROOT"
       unset GGATE_CONFIG GGATE_CONSOLE_URL GGATE_API_KEY
-      GGATE_HOME="$TEST_GGATE_HOME" uv run --no-project "${dev_deps[@]}" --with-editable "$ROOT" python -m pytest tests
+      GGATE_HOME="$TEST_GGATE_HOME" uv run --no-project --python "$python_bin" "${dev_deps[@]}" --with-editable "$ROOT" python -m pytest tests
     )
     return 0
   fi
