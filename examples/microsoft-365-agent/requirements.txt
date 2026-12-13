@@ -18,13 +18,13 @@ azure-core==1.41.0
     # via
     #   microsoft-agents-authentication-msal
     #   microsoft-agents-hosting-core
-certifi==2026.10.23
+certifi==2026.11.20
     # via requests
 cffi==2.1.1
     # via cryptography
-charset-normalizer==3.5.2
+charset-normalizer==3.5.3
     # via requests
-cryptography==50.0.2
+cryptography==51.0.1
     # via
     #   msal
     #   pyjwt
@@ -32,37 +32,37 @@ frozenlist==1.8.0
     # via
     #   aiohttp
     #   aiosignal
-idna==3.20
+idna==3.22
     # via
     #   requests
     #   yarl
 isodate==0.7.2
     # via microsoft-agents-hosting-core
-microsoft-agents-activity==1.9.0
+microsoft-agents-activity==1.10.0
     # via microsoft-agents-hosting-core
-microsoft-agents-authentication-msal==1.9.0
+microsoft-agents-authentication-msal==1.10.0
     # via -r requirements.in
-microsoft-agents-hosting-aiohttp==1.9.0
+microsoft-agents-hosting-aiohttp==1.10.0
     # via -r requirements.in
-microsoft-agents-hosting-core==1.9.0
+microsoft-agents-hosting-core==1.10.0
     # via
     #   -r requirements.in
     #   microsoft-agents-authentication-msal
     #   microsoft-agents-hosting-aiohttp
-msal==1.39.0
+msal==1.40.0
     # via microsoft-agents-authentication-msal
 multidict==7.2.1
     # via
     #   aiohttp
     #   yarl
-opentelemetry-api==1.45.1
+opentelemetry-api==1.46.1
     # via
     #   microsoft-agents-hosting-core
     #   opentelemetry-sdk
     #   opentelemetry-semantic-conventions
-opentelemetry-sdk==1.45.1
+opentelemetry-sdk==1.46.1
     # via microsoft-agents-hosting-core
-opentelemetry-semantic-conventions==0.66b1
+opentelemetry-semantic-conventions==0.67b1
     # via opentelemetry-sdk
 propcache==0.5.4
     # via
@@ -70,9 +70,9 @@ propcache==0.5.4
     #   yarl
 pycparser==3.12
     # via cffi
-pydantic==2.14.1
+pydantic==2.14.4
     # via microsoft-agents-activity
-pydantic-core==2.50.1
+pydantic-core==2.50.5
     # via pydantic
 pyjwt==2.15.1
     # via
@@ -98,7 +98,7 @@ typing-extensions==4.16.0
     #   pydantic
     #   pydantic-core
     #   typing-inspection
-typing-inspection==0.4.4
+typing-inspection==0.4.5
     # via pydantic
 urllib3==2.8.0
     # via requests

@@ -5,7 +5,7 @@ and checks before tool results and responses are delivered. The status tool retu
 this example does not call a model or Microsoft Graph. Replace its body with your own operation,
 keeping the preflight before the operation and the result scan before returning its output.
 
-From this directory, with Python 3.10 or newer:
+From this directory, with Python 3.11 or newer:
 
 ```sh
 python -m venv .venv

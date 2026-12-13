@@ -1,2 +1,2 @@
-semantic-kernel==1.47.0
-anthropic==2.6.0
+semantic-kernel==1.48.0
+anthropic==2.20.0

@@ -1,1 +1,1 @@
-google-adk==2.14.0
+google-adk==2.16.1
