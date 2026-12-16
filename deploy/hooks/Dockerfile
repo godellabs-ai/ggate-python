@@ -1,16 +1,16 @@
 # ggate-hooks: the Gödel Gate model gateway and Copilot Studio threat detection endpoint.
 #
+# Build from the root of a ggate-python checkout (a release tag, for example v0.7.1):
+#
 #   docker build -t ggate-hooks -f deploy/hooks/Dockerfile .
 #   docker run --env-file hooks.env -p 8080:8080 ggate-hooks
 #
-# Installs ggate from a wheel in dist/ when there is one (a local build), else from PyPI.
+# The image installs the SDK from this checkout, not from a package index.
 FROM python:3.13-slim
 
-COPY dis[t]/ /tmp/dist/
-RUN set -eux; \
-    wheel="$(ls /tmp/dist/ggate-*.whl 2>/dev/null | head -n 1 || true)"; \
-    if [ -n "$wheel" ]; then pip install --no-cache-dir "${wheel}[hooks]"; else pip install --no-cache-dir "ggate[hooks]"; fi; \
-    rm -rf /tmp/dist
+COPY pyproject.toml README.md /tmp/ggate/
+COPY src/ /tmp/ggate/src/
+RUN pip install --no-cache-dir "/tmp/ggate[hooks]" && rm -rf /tmp/ggate
 
 USER 10001
 ENV GGATE_HOOKS_LISTEN=0.0.0.0:8080 \
