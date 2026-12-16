@@ -25,6 +25,8 @@ dspy = ["dspy>=3.5.0,<4"]
 phidata = ["phidata>=2.7.10,<3"]
 agno = ["agno>=3.3.3,<4"]
 microsoft-365-agents = ["microsoft-agents-hosting-core>=1.10.0,<2"]
+# Copilot Studio webhook token validation (Entra ID RS256 tokens).
+hooks = ["PyJWT[crypto]>=2.10,<3"]
 all = [
   "microsoft-agents-hosting-core>=1.10.0,<2",
   "openai>=2.30.0,<4",
@@ -40,5 +42,16 @@ all = [
 ]
 dev = ["pytest>=9.2.0,<10", "microsoft-agents-hosting-core>=1.10.0,<2", "langchain-core>=1.9.4,<2"]
 
+[project.entry-points.opentelemetry_instrumentor]
+ggate = "ggate.autoinstrument.otel:GgateInstrumentor"
+
+[project.scripts]
+ggate-instrument = "ggate.autoinstrument.cli:main"
+ggate-hooks = "ggate.integrations.hooks_server:main"
+
 [tool.hatch.build.targets.wheel]
 packages = ["src/ggate"]
+
+# Starts the auto-instrumentation hooks at interpreter start, only when GGATE_AUTO_INSTRUMENT is set.
+[tool.hatch.build.targets.wheel.force-include]
+"src/ggate-autoinstrument.pth" = "ggate-autoinstrument.pth"

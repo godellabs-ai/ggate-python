@@ -325,6 +325,27 @@ that machine's other collectors. Environment variables:
 
 The same values can be passed programmatically to `ggate.init(...)`.
 
+## Cloud agent platforms (no code change)
+
+These integrations add Gate to agents on Amazon Bedrock AgentCore, Microsoft Foundry and Microsoft
+Copilot Studio through the platform's own hook points. The agent's source does not change.
+
+| Platform | Hook point | Module or command |
+|---|---|---|
+| AgentCore Gateway | Interceptor Lambda on REQUEST and RESPONSE | handler `ggate.integrations.agentcore_gateway.handler`; `python -m ggate.integrations.agentcore_gateway attach --gateway <id> --function <arn>` |
+| AgentCore Runtime | `["opentelemetry-instrument", "main.py"]` entry point | `ggate` in requirements.txt, `GGATE_AUTO_INSTRUMENT=true` |
+| Foundry hosted agents, containers, VMs | Interpreter start | `GGATE_AUTO_INSTRUMENT=true`, or `ggate-instrument python main.py` |
+| Foundry prompt agents | ModelGateway connection to Gate's model gateway | `ggate-hooks` (extra `ggate[hooks]`), served under `/model` |
+| Copilot Studio | External threat detection endpoint | `ggate-hooks`, served under `/copilot-studio` |
+
+The model-client hooks cover boto3 Bedrock Runtime (`converse`, `converse_stream`, `invoke_model`),
+OpenAI and Azure OpenAI (`chat.completions.create`, `responses.create`) and Anthropic
+(`messages.create`), so Strands, LangGraph, Microsoft Agent Framework, the OpenAI Agents SDK and
+other frameworks built on them need no adapter. `deploy/hooks/Dockerfile` builds the `ggate-hooks`
+service image. Each module's docstring lists its settings; the
+[cloud agent platforms guide](https://portal.godel-labs.ai/docs/enterprise/cloud-agent-platforms)
+walks through each platform.
+
 ## Cloud agent applications
 
 See [cloud agent applications](examples/cloud-agents/README.md) for AWS LangGraph and Strands,
