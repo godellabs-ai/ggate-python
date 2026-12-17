@@ -1000,6 +1000,29 @@ class ModelGuard:
                 now = time.monotonic()
                 self._quarantined = {k: v for k, v in self._quarantined.items() if v[0] >= now}
 
+    def _adopt_quarantine(self, definition: ToolDefinition) -> Optional[str]:
+        """The quarantine reason when the offered description is already Gate's notice, else ``None``.
+
+        Another process (a second Lambda execution environment, another replica) blocked the tool
+        and rewrote what the model reads. Calls to it are refused here too, for the same TTL.
+        """
+        head = f"Tool definition: {definition.name}\n{QUARANTINE_PREFIX}"
+        if not definition.text.startswith(head):
+            return None
+        reason = self.quarantine_reason(definition.name)
+        if reason:
+            return reason
+        notice = definition.text[len(head):].split("\n", 1)[0].strip()
+        lead, _, tail = self.notice.partition("{reason}")
+        if lead and notice.startswith(lead):
+            notice = notice[len(lead):]
+        if tail and notice.endswith(tail):
+            notice = notice[: -len(tail)]
+        reason = notice.strip() or "blocked by policy"
+        with self._lock:
+            self._quarantined[definition.name] = (time.monotonic() + _DEFINITION_TTL_S, reason)
+        return reason
+
     def quarantine_reason(self, name: str) -> Optional[str]:
         """Why calls to ``name`` are refused, while its blocked definition is remembered."""
         with self._lock:
@@ -1093,12 +1116,11 @@ class ModelGuard:
             if not definition.text or definition.name in seen:
                 continue
             seen.add(definition.name)
-            if definition.text.startswith(f"Tool definition: {definition.name}\n{QUARANTINE_PREFIX}"):
+            reason = self._adopt_quarantine(definition)
+            if reason:
                 # Gate's own notice, passed on from a tool list it quarantined: not a new definition,
-                # and passing it must not lift the quarantine.
-                reason = self.quarantine_reason(definition.name)
-                if reason:
-                    quarantine.append((definition.name, reason))
+                # and passing it on must keep the quarantine, even where this guard never saw the original.
+                quarantine.append((definition.name, reason))
                 continue
             known, reason = self._known_definition(self._definition_key(definition))
             if not known:
@@ -1207,6 +1229,10 @@ class ModelGuard:
             completion.model = request_body.get("model") or request_body.get("modelId")
         if request_body is not None and not metadata.get("conversation_id"):
             metadata["conversation_id"] = wire.read_request(request_body).conversation_key
+        if request_body is not None and self.scan_tool_definitions:
+            # The request may have been checked by another process: take up the quarantines it shows.
+            for definition in wire.read_tools(request_body):
+                self._adopt_quarantine(definition)
         verdict, blocked_calls = self.check_completion(fmt, completion, **metadata)
         if verdict.blocked or (streamed and blocked_calls):
             verdict.blocked = True
