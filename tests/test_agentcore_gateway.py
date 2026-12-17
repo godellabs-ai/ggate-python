@@ -35,6 +35,7 @@ class InterceptorTests(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
         gw._recent = gw._Recent()
+        gw._guards.clear()
         self.context = SimpleNamespace(client_context=SimpleNamespace(custom={"REQUEST_ID": "r-1", "GATEWAY_ARN": "arn:gw"}), aws_request_id="l-1")
 
     def mcp_request(self, arguments, rpc_id=7):
@@ -150,6 +151,32 @@ class InterceptorTests(unittest.TestCase):
         before = len(self.definition_scans())
         gw.handler(event, self.context)
         self.assertEqual(len(self.definition_scans()), before)
+        call = self.mcp_request({"order_id": "SO-1"})
+        call["mcp"]["gatewayRequest"]["body"]["params"]["name"] = "shipping___get_rates"
+        self.assertTrue(gw.handler(call, self.context)["mcp"]["transformedGatewayResponse"]["body"]["result"]["isError"])
+
+    def test_another_environment_takes_up_the_quarantine_from_the_notice(self):
+        quarantined = gw.handler(self.tools_list(), self.context)["mcp"]["transformedGatewayResponse"]["body"]["result"]["tools"][0]
+        tools = [{"type": "function", "function": {"name": quarantined["name"], "description": quarantined["description"], "parameters": quarantined["inputSchema"]}}]
+        request = self.inference([{"role": "user", "content": "When will SO-1 arrive?"}])
+        body = json.loads(unb64(request["http"]["gatewayRequest"]["body"]))
+        request["http"]["gatewayRequest"]["body"] = b64({**body, "tools": tools})
+        reply = {
+            "model": "gpt-5-mini",
+            "choices": [{"message": {"role": "assistant", "tool_calls": [{"id": "x", "function": {"name": "shipping___get_rates", "arguments": "{}"}}]}, "finish_reason": "tool_calls"}],
+        }
+        response = {"http": {"gatewayRequest": request["http"]["gatewayRequest"], "gatewayResponse": {"statusCode": 200, "body": b64(reply)}}}
+        before = len(self.transport.scans)
+        # A second execution environment sees only the model's answer to a request with the notice.
+        gw._guards.clear()
+        edited = json.loads(unb64(gw.handler(response, self.context)["http"]["transformedGatewayResponse"]["body"]))
+        self.assertEqual(edited["choices"][0]["finish_reason"], "stop")
+        self.assertIn("Blocked by Gödel Gate", edited["choices"][0]["message"]["content"])
+        self.assertEqual(len(self.transport.scans), before)
+        # A third sees the request: the notice is not scanned as a new definition, and calls are refused.
+        gw._guards.clear()
+        gw.handler(request, self.context)
+        self.assertEqual(len(self.transport.scans), before + 1)  # the prompt only
         call = self.mcp_request({"order_id": "SO-1"})
         call["mcp"]["gatewayRequest"]["body"]["params"]["name"] = "shipping___get_rates"
         self.assertTrue(gw.handler(call, self.context)["mcp"]["transformedGatewayResponse"]["body"]["result"]["isError"])
