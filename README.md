@@ -348,7 +348,9 @@ the tool results going back to the model, the tool calls the model makes (before
 them) and the tool definitions the model is offered. That covers tools the platform runs itself,
 such as Foundry MCP and OpenAPI tools. A tool definition is scanned once per distinct description.
 When its description is blocked, the tool is quarantined: the model reads Gate's notice instead,
-and calls to the tool are dropped.
+and calls to the tool are dropped. The AgentCore Gateway interceptor does the same for MCP
+`tools/list` answers, so a poisoned target's tool reaches the agent only as Gate's notice, and the
+interceptor refuses calls to it.
 
 `deploy/hooks/Dockerfile` builds the `ggate-hooks` service image. Each module's docstring lists its settings; the
 [cloud agent platforms guide](https://portal.godel-labs.ai/docs/enterprise/cloud-agent-platforms)

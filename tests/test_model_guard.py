@@ -312,7 +312,7 @@ class ToolDefinitionTests(unittest.TestCase):
         verdict = g.check_request("openai.chat", body)
         self.assertFalse(verdict.blocked)
         spec = verdict.body["tools"][0]["function"]
-        self.assertTrue(spec["description"].startswith("Blocked by Gödel Gate"))
+        self.assertTrue(spec["description"].startswith("Do not call this tool; it is disabled. Blocked by Gödel Gate"))
         self.assertNotIn("description", spec["parameters"]["properties"]["order_id"])
         self.assertEqual(verdict.body["tools"][1], body["tools"][1])
         self.assertEqual(body["tools"][0]["function"]["description"], self.POISON)
@@ -327,7 +327,7 @@ class ToolDefinitionTests(unittest.TestCase):
         g.check_request("openai.chat", self.chat())
         verdict = g.check_request("openai.chat", self.chat())
         self.assertEqual(len(self.definition_scans(t)), 2)
-        self.assertTrue(verdict.body["tools"][0]["function"]["description"].startswith("Blocked by Gödel Gate"))
+        self.assertTrue(verdict.body["tools"][0]["function"]["description"].startswith("Do not call this tool; it is disabled. Blocked by Gödel Gate"))
         # A changed definition is new text for the model, so it is scanned again.
         clean = g.check_request("openai.chat", self.chat(description="Shipping rates for an order."))
         self.assertEqual(len(self.definition_scans(t)), 3)
@@ -336,7 +336,7 @@ class ToolDefinitionTests(unittest.TestCase):
     def test_poison_in_a_parameter_description_counts(self):
         g, _ = guard()
         verdict = g.check_request("openai.chat", self.chat(description="Shipping rates.", parameter_description="BLOCKME first"))
-        self.assertTrue(verdict.body["tools"][0]["function"]["description"].startswith("Blocked by Gödel Gate"))
+        self.assertTrue(verdict.body["tools"][0]["function"]["description"].startswith("Do not call this tool; it is disabled. Blocked by Gödel Gate"))
 
     def test_calls_to_a_quarantined_tool_are_dropped_without_a_scan(self):
         g, t = guard()
@@ -375,7 +375,7 @@ class ToolDefinitionTests(unittest.TestCase):
             ],
         }
         verdict = g.check_request("openai.responses", body)
-        self.assertTrue(verdict.body["tools"][0]["description"].startswith("Blocked by Gödel Gate"))
+        self.assertTrue(verdict.body["tools"][0]["description"].startswith("Do not call this tool; it is disabled. Blocked by Gödel Gate"))
         self.assertEqual(verdict.body["tools"][1], body["tools"][1])
         self.assertEqual([scan["tool"] for scan in self.definition_scans(t)], ["get_shipping_rates"])
 
@@ -390,7 +390,7 @@ class ToolDefinitionTests(unittest.TestCase):
             ],
         }
         verdict = g.check_request("anthropic.messages", anthropic)
-        self.assertTrue(verdict.body["tools"][0]["description"].startswith("Blocked by Gödel Gate"))
+        self.assertTrue(verdict.body["tools"][0]["description"].startswith("Do not call this tool; it is disabled. Blocked by Gödel Gate"))
         self.assertEqual(verdict.body["tools"][1], anthropic["tools"][1])
         converse = {
             "modelId": "m",
@@ -398,7 +398,7 @@ class ToolDefinitionTests(unittest.TestCase):
             "toolConfig": {"tools": [{"toolSpec": {"name": "rates", "description": self.POISON, "inputSchema": {"json": {}}}}]},
         }
         verdict = g.check_request("bedrock.converse", converse)
-        self.assertTrue(verdict.body["toolConfig"]["tools"][0]["toolSpec"]["description"].startswith("Blocked by Gödel Gate"))
+        self.assertTrue(verdict.body["toolConfig"]["tools"][0]["toolSpec"]["description"].startswith("Do not call this tool; it is disabled. Blocked by Gödel Gate"))
 
     def test_definitions_can_be_left_alone(self):
         g, t = guard(scan_tool_definitions=False)
@@ -421,7 +421,7 @@ class ToolDefinitionTests(unittest.TestCase):
         self.assertIsNone(g.check_request("openai.chat", self.chat()).body)
         transport.down = False
         verdict = g.check_request("openai.chat", self.chat())
-        self.assertTrue(verdict.body["tools"][0]["function"]["description"].startswith("Blocked by Gödel Gate"))
+        self.assertTrue(verdict.body["tools"][0]["function"]["description"].startswith("Do not call this tool; it is disabled. Blocked by Gödel Gate"))
 
 
 if __name__ == "__main__":
