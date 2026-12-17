@@ -2,8 +2,8 @@
 
 Agents point their model base URL at the gateway instead of the provider. Nothing else changes:
 the same request reaches the provider, and the same response shape comes back. On the way, the
-new prompt and tool results are checked before the provider is called, and tool calls and text are
-checked before the agent receives them (see :class:`ggate.integrations.llm.ModelGuard`).
+new prompt, tool results and tool definitions are checked before the provider is called, and tool
+calls and text are checked before the agent receives them (see :class:`ggate.integrations.llm.ModelGuard`).
 
 This is how Gate attaches to agents whose code you cannot change but whose model endpoint you can:
 a Microsoft Foundry prompt agent using a ``ModelGateway`` connection, an AgentCore Runtime or
@@ -170,7 +170,7 @@ class ModelGateway:
                 return Reply(200, {"content-type": "text/event-stream", "cache-control": "no-cache"}, reply.encode())
             return _json(200, reply)
         if verdict.changed:
-            logger.info("withheld tool output from a %s request: %s", fmt, verdict.reason)
+            logger.info("%s in a %s request: %s", verdict.change_summary(), fmt, verdict.reason)
             body = json.dumps(verdict.body).encode()
             request_body = verdict.body
         reply = self.forward(method, upstream_path, headers, body)
