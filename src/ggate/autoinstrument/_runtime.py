@@ -43,7 +43,7 @@ def guard() -> llm.ModelGuard:
 
 
 def _platform_agent_name() -> str:
-    for variable in ("AGENT_NAME", "FOUNDRY_AGENT_NAME", "AWS_BEDROCK_AGENTCORE_RUNTIME_NAME", "AWS_LAMBDA_FUNCTION_NAME", "OTEL_SERVICE_NAME"):
+    for variable in ("AGENT_NAME", "AWS_BEDROCK_AGENTCORE_RUNTIME_NAME", "AWS_LAMBDA_FUNCTION_NAME", "OTEL_SERVICE_NAME"):
         if os.environ.get(variable):
             return os.environ[variable]
     main = sys.argv[0] if sys.argv and sys.argv[0] not in ("", "-c", "-m") else "python-agent"

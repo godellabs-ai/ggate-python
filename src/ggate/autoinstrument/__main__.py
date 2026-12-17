@@ -1,8 +1,7 @@
 """``python -m ggate.autoinstrument main.py [args]`` or ``python -m ggate.autoinstrument -m pkg [args]``.
 
 Runs an unmodified agent with Gate's model-client hooks installed, in this interpreter. Use it where
-only the Python command line can be set, such as a Foundry hosted agent's ``entry_point`` or an
-AgentCore Runtime container's ``CMD``.
+only the Python command line can be set, such as an AgentCore Runtime container's ``CMD``.
 """
 
 import os

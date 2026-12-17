@@ -327,32 +327,30 @@ The same values can be passed programmatically to `ggate.init(...)`.
 
 ## Cloud agent platforms (no code change)
 
-These integrations add Gate to agents on Amazon Bedrock AgentCore, Microsoft Foundry and Microsoft
-Copilot Studio through the platform's own hook points. The agent's source does not change.
+These integrations add Gate to agents on Amazon Bedrock AgentCore through the platform's own hook
+points. The agent's source does not change.
 
 | Platform | Hook point | Module or command |
 |---|---|---|
 | AgentCore Gateway | Interceptor Lambda on REQUEST and RESPONSE | handler `ggate.integrations.agentcore_gateway.handler`; `python -m ggate.integrations.agentcore_gateway attach --gateway <id> --function <arn>` |
 | AgentCore Runtime | `["opentelemetry-instrument", "main.py"]` entry point | `ggate` in requirements.txt, `GGATE_AUTO_INSTRUMENT=true` |
-| Foundry hosted agents, containers, VMs | Interpreter start | `GGATE_AUTO_INSTRUMENT=true`, or `ggate-instrument python main.py` |
-| Foundry prompt agents | ModelGateway connection to Gate's model gateway | `ggate-hooks` (extra `ggate[hooks]`), served under `/model` |
-| Copilot Studio | External threat detection endpoint | `ggate-hooks`, served under `/copilot-studio` |
+| Other containers and VMs | Interpreter start | `GGATE_AUTO_INSTRUMENT=true`, or `ggate-instrument python main.py` |
 
 The model-client hooks cover boto3 Bedrock Runtime (`converse`, `converse_stream`, `invoke_model`),
 OpenAI and Azure OpenAI (`chat.completions.create`, `responses.create`) and Anthropic
 (`messages.create`), so Strands, LangGraph, Microsoft Agent Framework, the OpenAI Agents SDK and
 other frameworks built on them need no adapter.
 
-The model gateway and the model-client hooks check four things on each model call: the new prompt,
-the tool results going back to the model, the tool calls the model makes (before the platform runs
-them) and the tool definitions the model is offered. That covers tools the platform runs itself,
-such as Foundry MCP and OpenAPI tools. A tool definition is scanned once per distinct description.
+The model-client hooks and the interceptor's inference targets check four things on each model
+call: the new prompt, the tool results going back to the model, the tool calls the model makes
+(before they run) and the tool definitions the model is offered. A tool definition is scanned once
+per distinct description.
 When its description is blocked, the tool is quarantined: the model reads Gate's notice instead,
 and calls to the tool are dropped. The AgentCore Gateway interceptor does the same for MCP
 `tools/list` answers, so a poisoned target's tool reaches the agent only as Gate's notice, and the
 interceptor refuses calls to it.
 
-`deploy/hooks/Dockerfile` builds the `ggate-hooks` service image. Each module's docstring lists its settings; the
+Each module's docstring lists its settings; the
 [cloud agent platforms guide](https://portal.godel-labs.ai/docs/enterprise/cloud-agent-platforms)
 walks through each platform.
 
