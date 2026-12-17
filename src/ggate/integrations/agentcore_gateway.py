@@ -454,7 +454,7 @@ def _http(http: Dict[str, Any], context) -> Dict[str, Any]:
             },
         }
     if verdict.changed:
-        logger.info("ggate withheld tool output from a %s request: %s", fmt, verdict.reason)
+        logger.info("ggate %s in a %s request: %s", verdict.change_summary(), fmt, verdict.reason)
         return {
             "interceptorOutputVersion": OUTPUT_VERSION,
             "http": {"transformedGatewayRequest": {"body": _encode(verdict.body)}},

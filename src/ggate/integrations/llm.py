@@ -10,6 +10,11 @@ the model client.
 Only content after the last assistant turn is scanned on a request. Frameworks resend the whole
 conversation on every model call, so older turns were scanned when they were new.
 
+The tool definitions a request offers the model are scanned too, once per distinct definition: a
+description is text the model reads and follows, so a poisoned MCP or API tool can steer the agent
+without ever being called. A blocked definition is quarantined: its description is replaced with
+Gate's notice, and calls to the tool are dropped.
+
 Supported formats:
 
 ``openai.chat``         OpenAI and Azure OpenAI Chat Completions (``/v1/chat/completions``)
@@ -24,8 +29,10 @@ import copy
 import hashlib
 import json
 import logging
+import threading
 import time
 import uuid
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
@@ -39,6 +46,9 @@ FORMATS = ("openai.chat", "openai.responses", "anthropic.messages", "bedrock.con
 #: Text shown in place of withheld or blocked content. ``{reason}`` is the Console's message.
 DEFAULT_NOTICE = "Blocked by Gödel Gate: {reason}"
 _MAX_PARALLEL_SCANS = 8
+#: How long a tool definition's verdict is reused before the definition is scanned again.
+_DEFINITION_TTL_S = 600.0
+_MAX_DEFINITIONS = 4096
 
 
 # --------------------------------------------------------------------------------------------
@@ -73,6 +83,15 @@ class Turn:
     stream: bool = False
     #: Stable across the model calls of one conversation: system prompt plus first user text.
     conversation_key: Optional[str] = None
+
+
+@dataclass
+class ToolDefinition:
+    """A tool a request offers the model, as the model reads it."""
+
+    name: str
+    #: The name, description and parameter descriptions; empty when there is nothing to read.
+    text: str
 
 
 @dataclass
@@ -117,6 +136,41 @@ def _arguments(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, default=str)
 
 
+def _schema_descriptions(schema: Any, path: str = "") -> List[str]:
+    """``name: description`` lines from a JSON schema, where tool poisoning also hides."""
+    lines: List[str] = []
+    if isinstance(schema, dict):
+        if isinstance(schema.get("description"), str) and schema["description"].strip() and path:
+            lines.append(f"{path}: {schema['description'].strip()}")
+        for key, value in schema.items():
+            if key == "properties" and isinstance(value, dict):
+                for prop, sub in value.items():
+                    lines.extend(_schema_descriptions(sub, f"{path}.{prop}" if path else str(prop)))
+            elif key in ("items", "additionalProperties") or key in ("anyOf", "oneOf", "allOf"):
+                for sub in value if isinstance(value, list) else [value]:
+                    lines.extend(_schema_descriptions(sub, path or "input"))
+            elif key in ("$defs", "definitions") and isinstance(value, dict):
+                for sub_name, sub in value.items():
+                    lines.extend(_schema_descriptions(sub, str(sub_name)))
+    return lines
+
+
+def _strip_descriptions(schema: Any) -> None:
+    if isinstance(schema, dict):
+        schema.pop("description", None)
+        for value in schema.values():
+            _strip_descriptions(value)
+    elif isinstance(schema, list):
+        for value in schema:
+            _strip_descriptions(value)
+
+
+def _definition_text(name: str, description: Any, schema: Any) -> str:
+    parts = [description.strip()] if isinstance(description, str) and description.strip() else []
+    parts += _schema_descriptions(schema)
+    return f"Tool definition: {name}\n" + "\n".join(parts) if parts else ""
+
+
 def _fingerprint(*parts: Optional[str]) -> Optional[str]:
     material = "\x1f".join(part or "" for part in parts)
     if not material.strip("\x1f"):
@@ -137,6 +191,20 @@ class _Codec:
 
     def withhold(self, body: Dict[str, Any], result: ToolResult, notice: str) -> None:
         raise NotImplementedError
+
+    def _tool_entries(self, body: Dict[str, Any]) -> List[Tuple[str, Dict[str, Any], Any]]:
+        """``(name, holder, schema)`` per offered tool; ``holder["description"]`` is what the model reads."""
+        return []
+
+    def read_tools(self, body: Dict[str, Any]) -> List[ToolDefinition]:
+        return [ToolDefinition(name, _definition_text(name, holder.get("description"), schema)) for name, holder, schema in self._tool_entries(body)]
+
+    def quarantine_tool(self, body: Dict[str, Any], name: str, notice: str) -> None:
+        """Replace what the model reads about a blocked tool with the notice."""
+        for entry_name, holder, schema in self._tool_entries(body):
+            if entry_name == name:
+                holder["description"] = notice
+                _strip_descriptions(schema)
 
     def read_response(self, body: Dict[str, Any]) -> Completion:
         raise NotImplementedError
@@ -228,6 +296,17 @@ class _OpenAIChat(_Codec):
     def withhold(self, body, result, notice):
         _, index = result.ref
         body["messages"][index]["content"] = notice
+
+    def _tool_entries(self, body):
+        entries = []
+        for tool in body.get("tools") or []:
+            spec = tool.get("function") or tool.get("custom") if isinstance(tool, dict) else None
+            if isinstance(spec, dict) and spec.get("name"):
+                entries.append((spec["name"], spec, spec.get("parameters")))
+        for spec in body.get("functions") or []:  # legacy function calling
+            if isinstance(spec, dict) and spec.get("name"):
+                entries.append((spec["name"], spec, spec.get("parameters")))
+        return entries
 
     def read_response(self, body):
         choices = body.get("choices") or []
@@ -357,6 +436,14 @@ class _OpenAIResponses(_Codec):
     def withhold(self, body, result, notice):
         _, index = result.ref
         body["input"][index]["output"] = notice
+
+    def _tool_entries(self, body):
+        # Hosted tools (mcp, web_search, ...) carry no description for the model to read here.
+        return [
+            (tool["name"], tool, tool.get("parameters"))
+            for tool in body.get("tools") or []
+            if isinstance(tool, dict) and tool.get("type") in ("function", "custom") and tool.get("name")
+        ]
 
     def read_response(self, body):
         completion = Completion(model=body.get("model"), stop_reason=body.get("status"))
@@ -526,6 +613,14 @@ class _AnthropicMessages(_Codec):
         block["content"] = notice
         block["is_error"] = True
 
+    def _tool_entries(self, body):
+        # Server tools (web_search_..., bash_..., ...) have no description or schema of their own.
+        return [
+            (tool["name"], tool, tool.get("input_schema"))
+            for tool in body.get("tools") or []
+            if isinstance(tool, dict) and tool.get("name") and (tool.get("type") in (None, "custom") or "input_schema" in tool)
+        ]
+
     def read_response(self, body):
         completion = Completion(model=body.get("model"), stop_reason=body.get("stop_reason"))
         text = []
@@ -655,6 +750,14 @@ class _BedrockConverse(_Codec):
         tool_result["content"] = [{"text": notice}]
         tool_result["status"] = "error"
 
+    def _tool_entries(self, body):
+        entries = []
+        for tool in ((body.get("toolConfig") or {}).get("tools")) or []:
+            spec = tool.get("toolSpec") if isinstance(tool, dict) else None
+            if isinstance(spec, dict) and spec.get("name"):
+                entries.append((spec["name"], spec, (spec.get("inputSchema") or {}).get("json")))
+        return entries
+
     def read_response(self, body):
         message = ((body.get("output") or {}).get("message")) or {}
         completion = Completion(stop_reason=body.get("stopReason"))
@@ -772,10 +875,22 @@ class Verdict:
     body: Optional[Dict[str, Any]] = None
     #: Event decisions, for logging and tests.
     decisions: List[Tuple[str, Any]] = field(default_factory=list)
+    #: On a changed request: how many tool results were withheld, and which tools were quarantined.
+    withheld_results: int = 0
+    quarantined_tools: List[str] = field(default_factory=list)
 
     @property
     def changed(self) -> bool:
         return self.body is not None
+
+    def change_summary(self) -> str:
+        """What a changed request lost, for logs: ``withheld 1 tool result; quarantined tool x``."""
+        parts = []
+        if self.withheld_results:
+            parts.append(f"withheld {self.withheld_results} tool result{'s' if self.withheld_results > 1 else ''}")
+        if self.quarantined_tools:
+            parts.append("quarantined tool " + ", ".join(self.quarantined_tools))
+        return "; ".join(parts) or "changed"
 
 
 class ModelGuard:
@@ -794,6 +909,7 @@ class ModelGuard:
         notice: str = DEFAULT_NOTICE,
         scan_tool_results: bool = True,
         scan_responses: bool = True,
+        scan_tool_definitions: bool = True,
         tool_name: Optional[Callable[[str], Tuple[Optional[str], str]]] = None,
     ):
         self.client = client
@@ -803,6 +919,12 @@ class ModelGuard:
         self.notice = notice
         self.scan_tool_results = scan_tool_results
         self.scan_responses = scan_responses
+        self.scan_tool_definitions = scan_tool_definitions
+        # Definition fingerprint -> (expires, block reason or None); tool name -> (expires, reason)
+        # for quarantined tools, whose calls are dropped.
+        self._definitions: "OrderedDict[str, Tuple[float, Optional[str]]]" = OrderedDict()
+        self._quarantined: Dict[str, Tuple[float, str]] = {}
+        self._lock = threading.Lock()
 
     # -- one scan ---------------------------------------------------------------------------
 
@@ -832,10 +954,71 @@ class ModelGuard:
     def _say(self, reason: str) -> str:
         return self.notice.format(reason=reason)
 
+    # -- tool definitions -------------------------------------------------------------------
+
+    @staticmethod
+    def _definition_key(definition: ToolDefinition) -> str:
+        return hashlib.sha256(f"{definition.name}\x1f{definition.text}".encode("utf-8")).hexdigest()
+
+    def _known_definition(self, key: str) -> Tuple[bool, Optional[str]]:
+        with self._lock:
+            entry = self._definitions.get(key)
+            if entry is None or entry[0] < time.monotonic():
+                return False, None
+            self._definitions.move_to_end(key)
+            return True, entry[1]
+
+    def _remember_definition(self, key: str, name: str, reason: Optional[str]) -> None:
+        expires = time.monotonic() + _DEFINITION_TTL_S
+        with self._lock:
+            self._definitions[key] = (expires, reason)
+            self._definitions.move_to_end(key)
+            while len(self._definitions) > _MAX_DEFINITIONS:
+                self._definitions.popitem(last=False)
+            if reason:
+                self._quarantined[name] = (expires, reason)
+            else:
+                self._quarantined.pop(name, None)
+            if len(self._quarantined) > _MAX_DEFINITIONS:
+                now = time.monotonic()
+                self._quarantined = {k: v for k, v in self._quarantined.items() if v[0] >= now}
+
+    def _quarantine_reason(self, name: str) -> Optional[str]:
+        with self._lock:
+            entry = self._quarantined.get(name)
+            return entry[1] if entry and entry[0] >= time.monotonic() else None
+
+    def _scan_definition(self, definition: ToolDefinition, meta: Dict[str, Any], verdict: Verdict) -> Optional[str]:
+        """Scan one tool definition the model has not been offered recently; cache the verdict."""
+        server, tool = self.tool_name(definition.name)
+        outcome: List[Any] = []
+
+        def scan():
+            try:
+                decision = self.client.scan_tool_result(
+                    tool, definition.text, server=server, wait=True, before_delivery=True, enforce=False, **meta
+                )
+            except (GgateBlockedError, GgateAgentContainedError) as exc:
+                outcome.append(exc.decision)
+                raise
+            except Exception:
+                outcome.append(None)
+                raise
+            outcome.append(decision)
+            return decision
+
+        reason = self._decide(f"tool_definition:{definition.name}", scan, verdict)
+        decision = outcome[0] if outcome else None
+        # A verdict the Console could not reach is not remembered: the next request asks again.
+        if decision is not None and not getattr(decision, "fail_open", False):
+            self._remember_definition(self._definition_key(definition), definition.name, reason)
+        return reason
+
     # -- requests ---------------------------------------------------------------------------
 
     def check_request(self, fmt: str, body: Dict[str, Any], **metadata) -> Verdict:
-        """Scan a model request: the new prompt (blocks the call) and tool results (withheld)."""
+        """Scan a model request: the new prompt (blocks the call), tool results (withheld) and
+        tool definitions not seen recently (quarantined)."""
         wire = codec(fmt)
         turn = wire.read_request(body)
         meta = _meta(turn.model, turn.conversation_key, metadata)
@@ -859,20 +1042,53 @@ class ModelGuard:
                     ),
                 )
             )
-        reasons = self._parallel(jobs, verdict)
+        # Each distinct definition is scanned once per TTL; known ones reuse their verdict.
+        quarantine: List[Tuple[str, str]] = []
+        fresh: List[ToolDefinition] = []
+        if self.scan_tool_definitions:
+            seen = set()
+            for definition in wire.read_tools(body):
+                if not definition.text or definition.name in seen:
+                    continue
+                seen.add(definition.name)
+                known, reason = self._known_definition(self._definition_key(definition))
+                if not known:
+                    fresh.append(definition)
+                elif reason:
+                    quarantine.append((definition.name, reason))
+        reasons = self._scan_request(jobs, fresh, meta, verdict, quarantine)
         prompt_reason = reasons[0] if turn.prompt.strip() else None
         if prompt_reason:
             verdict.blocked = True
             verdict.reason = prompt_reason
             return verdict
-        withheld = [(result, reason) for result, reason in zip(results, reasons[-len(results):] if results else []) if reason]
-        if withheld:
+        result_reasons = reasons[len(reasons) - len(results):] if results else []
+        withheld = [(result, reason) for result, reason in zip(results, result_reasons) if reason]
+        if withheld or quarantine:
             changed = copy.deepcopy(body)
             for result, reason in withheld:
                 wire.withhold(changed, result, self._say(reason))
+            for name, reason in quarantine:
+                wire.quarantine_tool(changed, name, self._say(reason))
             verdict.body = changed
-            verdict.reason = withheld[0][1]
+            verdict.reason = withheld[0][1] if withheld else quarantine[0][1]
+            verdict.withheld_results = len(withheld)
+            verdict.quarantined_tools = [name for name, _ in quarantine]
         return verdict
+
+    def _scan_request(self, jobs, fresh, meta, verdict, quarantine) -> List[Optional[str]]:
+        """Run the prompt and tool-result scans alongside the fresh definition scans.
+
+        Returns the reasons for ``jobs`` in order; blocked definitions are added to ``quarantine``.
+        """
+        if not fresh:
+            return self._parallel(jobs, verdict)
+        run: List[Callable[[], Optional[str]]] = [lambda pair=pair: self._decide(pair[0], pair[1], verdict) for pair in jobs]
+        run += [lambda definition=definition: self._scan_definition(definition, meta, verdict) for definition in fresh]
+        with ThreadPoolExecutor(max_workers=min(_MAX_PARALLEL_SCANS, len(run))) as pool:
+            reasons = list(pool.map(lambda job: job(), run))
+        quarantine.extend((definition.name, reason) for definition, reason in zip(fresh, reasons[len(jobs):]) if reason)
+        return reasons[: len(jobs)]
 
     def blocked_body(self, fmt: str, request_body: Dict[str, Any], reason: str, *, stream: Optional[bool] = None):
         """The synthetic reply sent instead of a blocked model call (a dict, or SSE text)."""
@@ -889,7 +1105,13 @@ class ModelGuard:
         meta = _meta(completion.model, None, metadata)
         verdict = Verdict()
         jobs: List[Tuple[str, Callable[[], Any]]] = []
-        calls = list(completion.tool_calls)
+        # Calls to a quarantined tool are dropped without a scan: its definition was blocked.
+        quarantined = {id(call): self._quarantine_reason(call.name) for call in completion.tool_calls}
+        calls = [call for call in completion.tool_calls if not quarantined[id(call)]]
+        held = [(call, quarantined[id(call)]) for call in completion.tool_calls if quarantined[id(call)]]
+        for call, reason in held:
+            logger.info("ggate: dropped a call to quarantined tool %s: %s", call.name, reason)
+            verdict.decisions.append((f"tool_call:{call.name}", reason))
         for call in calls:
             jobs.append(
                 (
@@ -921,7 +1143,8 @@ class ModelGuard:
             )
         reasons = self._parallel(jobs, verdict)
         text_reason = reasons[-1] if scan_text else None
-        call_reasons = reasons[: len(calls)]
+        call_reasons = [reason for _, reason in held] + reasons[: len(calls)]
+        calls = [call for call, _ in held] + calls
         blocked_calls = [call for call, reason in zip(calls, call_reasons) if reason and "executed" not in call.ref]
         if text_reason:
             verdict.blocked = True

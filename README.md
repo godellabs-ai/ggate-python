@@ -341,8 +341,16 @@ Copilot Studio through the platform's own hook points. The agent's source does n
 The model-client hooks cover boto3 Bedrock Runtime (`converse`, `converse_stream`, `invoke_model`),
 OpenAI and Azure OpenAI (`chat.completions.create`, `responses.create`) and Anthropic
 (`messages.create`), so Strands, LangGraph, Microsoft Agent Framework, the OpenAI Agents SDK and
-other frameworks built on them need no adapter. `deploy/hooks/Dockerfile` builds the `ggate-hooks`
-service image. Each module's docstring lists its settings; the
+other frameworks built on them need no adapter.
+
+The model gateway and the model-client hooks check four things on each model call: the new prompt,
+the tool results going back to the model, the tool calls the model makes (before the platform runs
+them) and the tool definitions the model is offered. That covers tools the platform runs itself,
+such as Foundry MCP and OpenAPI tools. A tool definition is scanned once per distinct description.
+When its description is blocked, the tool is quarantined: the model reads Gate's notice instead,
+and calls to the tool are dropped.
+
+`deploy/hooks/Dockerfile` builds the `ggate-hooks` service image. Each module's docstring lists its settings; the
 [cloud agent platforms guide](https://portal.godel-labs.ai/docs/enterprise/cloud-agent-platforms)
 walks through each platform.
 
