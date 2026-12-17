@@ -18,7 +18,7 @@ Gate's notice (telling the model not to call it), and calls to the tool are drop
 Supported formats:
 
 ``openai.chat``         OpenAI and Azure OpenAI Chat Completions (``/v1/chat/completions``)
-``openai.responses``    OpenAI Responses (``/v1/responses``), including Foundry
+``openai.responses``    OpenAI Responses (``/v1/responses``)
 ``anthropic.messages``  Anthropic Messages (``/v1/messages``) and Bedrock InvokeModel bodies for Claude
 ``bedrock.converse``    Amazon Bedrock Converse and ConverseStream
 """
