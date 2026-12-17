@@ -13,7 +13,7 @@ conversation on every model call, so older turns were scanned when they were new
 The tool definitions a request offers the model are scanned too, once per distinct definition: a
 description is text the model reads and follows, so a poisoned MCP or API tool can steer the agent
 without ever being called. A blocked definition is quarantined: its description is replaced with
-Gate's notice, and calls to the tool are dropped.
+Gate's notice (telling the model not to call it), and calls to the tool are dropped.
 
 Supported formats:
 
@@ -45,6 +45,8 @@ FORMATS = ("openai.chat", "openai.responses", "anthropic.messages", "bedrock.con
 
 #: Text shown in place of withheld or blocked content. ``{reason}`` is the Console's message.
 DEFAULT_NOTICE = "Blocked by Gödel Gate: {reason}"
+#: Starts the description of a quarantined tool, so the model leaves the tool alone.
+QUARANTINE_PREFIX = "Do not call this tool; it is disabled. "
 _MAX_PARALLEL_SCANS = 8
 #: How long a tool definition's verdict is reused before the definition is scanned again.
 _DEFINITION_TTL_S = 600.0
@@ -171,6 +173,21 @@ def _definition_text(name: str, description: Any, schema: Any) -> str:
     return f"Tool definition: {name}\n" + "\n".join(parts) if parts else ""
 
 
+def read_mcp_tools(tools: Any) -> List[ToolDefinition]:
+    """Definitions of the tools in an MCP ``tools/list`` result."""
+    return [
+        ToolDefinition(tool["name"], _definition_text(tool["name"], tool.get("description"), tool.get("inputSchema")))
+        for tool in tools or []
+        if isinstance(tool, dict) and tool.get("name")
+    ]
+
+
+def quarantine_mcp_tool(tool: Dict[str, Any], notice: str) -> None:
+    """Replace what the model reads about a blocked MCP tool with the notice."""
+    tool["description"] = QUARANTINE_PREFIX + notice
+    _strip_descriptions(tool.get("inputSchema"))
+
+
 def _fingerprint(*parts: Optional[str]) -> Optional[str]:
     material = "\x1f".join(part or "" for part in parts)
     if not material.strip("\x1f"):
@@ -203,7 +220,7 @@ class _Codec:
         """Replace what the model reads about a blocked tool with the notice."""
         for entry_name, holder, schema in self._tool_entries(body):
             if entry_name == name:
-                holder["description"] = notice
+                holder["description"] = QUARANTINE_PREFIX + notice
                 _strip_descriptions(schema)
 
     def read_response(self, body: Dict[str, Any]) -> Completion:
@@ -983,7 +1000,8 @@ class ModelGuard:
                 now = time.monotonic()
                 self._quarantined = {k: v for k, v in self._quarantined.items() if v[0] >= now}
 
-    def _quarantine_reason(self, name: str) -> Optional[str]:
+    def quarantine_reason(self, name: str) -> Optional[str]:
+        """Why calls to ``name`` are refused, while its blocked definition is remembered."""
         with self._lock:
             entry = self._quarantined.get(name)
             return entry[1] if entry and entry[0] >= time.monotonic() else None
@@ -1042,20 +1060,7 @@ class ModelGuard:
                     ),
                 )
             )
-        # Each distinct definition is scanned once per TTL; known ones reuse their verdict.
-        quarantine: List[Tuple[str, str]] = []
-        fresh: List[ToolDefinition] = []
-        if self.scan_tool_definitions:
-            seen = set()
-            for definition in wire.read_tools(body):
-                if not definition.text or definition.name in seen:
-                    continue
-                seen.add(definition.name)
-                known, reason = self._known_definition(self._definition_key(definition))
-                if not known:
-                    fresh.append(definition)
-                elif reason:
-                    quarantine.append((definition.name, reason))
+        quarantine, fresh = self._sort_definitions(wire.read_tools(body)) if self.scan_tool_definitions else ([], [])
         reasons = self._scan_request(jobs, fresh, meta, verdict, quarantine)
         prompt_reason = reasons[0] if turn.prompt.strip() else None
         if prompt_reason:
@@ -1075,6 +1080,42 @@ class ModelGuard:
             verdict.withheld_results = len(withheld)
             verdict.quarantined_tools = [name for name, _ in quarantine]
         return verdict
+
+    def _sort_definitions(self, definitions: List[ToolDefinition]) -> Tuple[List[Tuple[str, str]], List[ToolDefinition]]:
+        """Split definitions into known blocked ones ``(name, reason)`` and ones to scan.
+
+        Each distinct definition is scanned once per TTL; known ones reuse their verdict.
+        """
+        quarantine: List[Tuple[str, str]] = []
+        fresh: List[ToolDefinition] = []
+        seen = set()
+        for definition in definitions:
+            if not definition.text or definition.name in seen:
+                continue
+            seen.add(definition.name)
+            if definition.text.startswith(f"Tool definition: {definition.name}\n{QUARANTINE_PREFIX}"):
+                # Gate's own notice, passed on from a tool list it quarantined: not a new definition,
+                # and passing it must not lift the quarantine.
+                reason = self.quarantine_reason(definition.name)
+                if reason:
+                    quarantine.append((definition.name, reason))
+                continue
+            known, reason = self._known_definition(self._definition_key(definition))
+            if not known:
+                fresh.append(definition)
+            elif reason:
+                quarantine.append((definition.name, reason))
+        return quarantine, fresh
+
+    def check_tool_definitions(self, definitions: List[ToolDefinition], **metadata) -> List[Tuple[str, str]]:
+        """Scan tool definitions not seen recently, as offered by an MCP ``tools/list``.
+
+        Returns ``(name, reason)`` for each blocked definition; those tools are quarantined.
+        """
+        quarantine, fresh = self._sort_definitions(definitions)
+        if fresh:
+            self._scan_request([], fresh, _meta(None, None, metadata), Verdict(), quarantine)
+        return quarantine
 
     def _scan_request(self, jobs, fresh, meta, verdict, quarantine) -> List[Optional[str]]:
         """Run the prompt and tool-result scans alongside the fresh definition scans.
@@ -1106,7 +1147,7 @@ class ModelGuard:
         verdict = Verdict()
         jobs: List[Tuple[str, Callable[[], Any]]] = []
         # Calls to a quarantined tool are dropped without a scan: its definition was blocked.
-        quarantined = {id(call): self._quarantine_reason(call.name) for call in completion.tool_calls}
+        quarantined = {id(call): self.quarantine_reason(call.name) for call in completion.tool_calls}
         calls = [call for call in completion.tool_calls if not quarantined[id(call)]]
         held = [(call, quarantined[id(call)]) for call in completion.tool_calls if quarantined[id(call)]]
         for call, reason in held:

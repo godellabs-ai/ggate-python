@@ -8,6 +8,9 @@ MCP targets (``/mcp``)
     ``tools/call`` arguments are scanned before the gateway runs the tool. A blocked call never
     reaches the target; the agent gets an MCP tool error naming the policy. The tool's result is
     scanned before the agent sees it and replaced with the same kind of error when blocked.
+    Each tool a ``tools/list`` answer offers is scanned (once per distinct description) before
+    the agent sees it. A blocked tool is quarantined: its description becomes Gate's notice and
+    calls to it are refused by this execution environment.
 
 Inference targets (``/inference/...``)
     The new prompt and tool results in each model request are scanned before the model is called.
@@ -117,13 +120,22 @@ def _client(agent_name: Optional[str] = None) -> Client:
         return client
 
 
+_guards: Dict[int, llm.ModelGuard] = {}
+
+
 def _guard(client: Client) -> llm.ModelGuard:
-    return llm.ModelGuard(
-        client,
-        fail_closed=_flag("GGATE_FAIL_CLOSED"),
-        scan_responses=_flag("GGATE_SCAN_RESPONSES", True),
-        tool_name=_split_tool,
-    )
+    """One guard per client, so tool definition verdicts carry over between invocations."""
+    with _lock:
+        guard = _guards.get(id(client))
+        if guard is None or guard.client is not client:
+            guard = llm.ModelGuard(
+                client,
+                fail_closed=_flag("GGATE_FAIL_CLOSED"),
+                scan_responses=_flag("GGATE_SCAN_RESPONSES", True),
+                tool_name=_split_tool,
+            )
+            _guards[id(client)] = guard
+        return guard
 
 
 class _Recent:
@@ -315,6 +327,13 @@ def _mcp(mcp: Dict[str, Any], context) -> Dict[str, Any]:
     _recent.put((meta.get("session_id"), json.dumps(body.get("id"))), {"tool": tool, "server": server, "meta": meta})
     client = _client(_agent_name(request))
     guard = _guard(client)
+    quarantined = guard.quarantine_reason(full_name)
+    if quarantined:
+        logger.info("ggate refused a call to quarantined tool %s: %s", full_name, quarantined)
+        return {
+            "interceptorOutputVersion": OUTPUT_VERSION,
+            "mcp": {"transformedGatewayResponse": {"statusCode": 200, "body": _tool_error(body.get("id"), guard._say(quarantined))}},
+        }
     verdict = llm.Verdict()
     reason = guard._decide(
         f"tool_call:{tool}",
@@ -351,8 +370,10 @@ def _mcp_response(request: Dict[str, Any], response: Dict[str, Any], context) ->
     if not isinstance(body, dict) or not isinstance(body.get("result"), dict):
         return passthrough
     result = body["result"]
+    if isinstance(result.get("tools"), list):
+        return _tools_list_response(request, body, status, context) or passthrough
     if "content" not in result and "structuredContent" not in result:
-        return passthrough  # tools/list, initialize, ...
+        return passthrough  # initialize, ...
     request_body = request.get("body") if isinstance(request.get("body"), dict) else {}
     meta = _metadata(request, context) if request else {}
     remembered = _recent.get((meta.get("session_id") or _header(response.get("headers"), "mcp-session-id"), json.dumps(body.get("id"))))
@@ -389,6 +410,23 @@ def _mcp_response(request: Dict[str, Any], response: Dict[str, Any], context) ->
             "mcp": {"transformedGatewayResponse": {"statusCode": 200, "body": _tool_error(body.get("id"), guard._say(reason))}},
         }
     return passthrough
+
+
+def _tools_list_response(request: Dict[str, Any], body: Dict[str, Any], status, context) -> Optional[Dict[str, Any]]:
+    """Scan the tools a ``tools/list`` answer offers; quarantine blocked ones. ``None`` to pass."""
+    tools = body["result"]["tools"]
+    client = _client(_agent_name(request))
+    guard = _guard(client)
+    blocked = guard.check_tool_definitions(llm.read_mcp_tools(tools), **(_metadata(request, context) if request else {"framework": FRAMEWORK}))
+    if not blocked:
+        return None
+    reasons = dict(blocked)
+    changed = json.loads(json.dumps(body))
+    for tool in changed["result"]["tools"]:
+        if isinstance(tool, dict) and tool.get("name") in reasons:
+            llm.quarantine_mcp_tool(tool, guard._say(reasons[tool["name"]]))
+    logger.info("ggate quarantined tool %s: %s", ", ".join(sorted(reasons)), blocked[0][1])
+    return {"interceptorOutputVersion": OUTPUT_VERSION, "mcp": {"transformedGatewayResponse": {"statusCode": status, "body": changed}}}
 
 
 # --------------------------------------------------------------------------------------------
