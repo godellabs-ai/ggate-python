@@ -15,6 +15,16 @@ description is text the model reads and follows, so a poisoned MCP or API tool c
 without ever being called. A blocked definition is quarantined: its description is replaced with
 Gate's notice (telling the model not to call it), and calls to the tool are dropped.
 
+The scans of one request or response run concurrently, so each event is stamped (its timestamp
+and order number) before they start, in turn order: a request's tool results, then the user's
+new text, then the definitions offered with it; a response's tool calls, then its text. The
+Console then orders the session the way the conversation went, whichever scan finishes first.
+
+A guard that sees a tool call in a model's answer, or a tool result on its way to the agent,
+remembers it for a few minutes. Seen again on another path (the AgentCore Gateway sees a call
+in the model's answer and again in the MCP ``tools/call``, and a result in the MCP response and
+again in the next model request), it keeps its first verdict and is not recorded a second time.
+
 Supported formats:
 
 ``openai.chat``         OpenAI and Azure OpenAI Chat Completions (``/v1/chat/completions``)
@@ -32,11 +42,12 @@ import logging
 import threading
 import time
 import uuid
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
+from ..core.event import Stamp, stamp
 from ..exceptions import GgateAgentContainedError, GgateBlockedError
 
 logger = logging.getLogger("ggate.integrations")
@@ -51,6 +62,9 @@ _MAX_PARALLEL_SCANS = 8
 #: How long a tool definition's verdict is reused before the definition is scanned again.
 _DEFINITION_TTL_S = 600.0
 _MAX_DEFINITIONS = 4096
+#: How long a checked tool call or result waits to be seen again on another path.
+_STEP_TTL_S = 300.0
+_MAX_STEPS = 4096
 
 
 # --------------------------------------------------------------------------------------------
@@ -910,6 +924,80 @@ class Verdict:
         return "; ".join(parts) or "changed"
 
 
+def _canonical_arguments(value: Any) -> str:
+    """Tool call arguments in one spelling: a model writes a JSON string, an MCP client an object."""
+    if isinstance(value, str):
+        try:
+            value = json.loads(value) if value.strip() else {}
+        except ValueError:
+            return value.strip()
+    return json.dumps({} if value is None else value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str)
+
+
+def _call_keys(session_id: Optional[str], name: str, arguments: Any) -> List[Tuple[Any, ...]]:
+    # Without a session two agents' identical calls would look like one.
+    return [("call", session_id, name, _canonical_arguments(arguments))] if session_id else []
+
+
+def _result_keys(session_id: Optional[str], call_id: Optional[str], text: str) -> List[Tuple[Any, ...]]:
+    if not session_id:
+        return []
+    keys: List[Tuple[Any, ...]] = [("result", session_id, "id", call_id)] if call_id else []
+    if text.strip():
+        keys.append(("result", session_id, "text", hashlib.sha256(text.encode("utf-8")).hexdigest()))
+    return keys
+
+
+@dataclass(eq=False)
+class _Step:
+    value: Any
+    keys: Tuple[Tuple[Any, ...], ...]
+    expires: float
+
+
+class _Steps:
+    """Checked tool calls and results waiting to be seen again on another path. Each is taken once,
+    so a call the model really makes twice is still recorded twice."""
+
+    def __init__(self, ttl: float = _STEP_TTL_S, size: int = _MAX_STEPS):
+        self._ttl, self._size = ttl, size
+        self._order: "deque[_Step]" = deque()
+        self._by_key: Dict[Tuple[Any, ...], List[_Step]] = {}
+        self._lock = threading.Lock()
+
+    def put(self, keys: List[Tuple[Any, ...]], value: Any) -> None:
+        if not keys:
+            return
+        step = _Step(value, tuple(keys), time.monotonic() + self._ttl)
+        with self._lock:
+            self._order.append(step)
+            for key in step.keys:
+                self._by_key.setdefault(key, []).append(step)
+            while len(self._order) > self._size:
+                self._drop(self._order.popleft())
+
+    def take(self, keys: List[Tuple[Any, ...]]) -> Any:
+        """The oldest live step under the first key that has one, removed under all of its keys."""
+        now = time.monotonic()
+        with self._lock:
+            for key in keys:
+                for step in list(self._by_key.get(key, ())):
+                    self._drop(step)
+                    if step.expires >= now:
+                        return step.value
+        return None
+
+    def _drop(self, step: _Step) -> None:
+        for key in step.keys:
+            bucket = self._by_key.get(key)
+            if bucket is None:
+                continue
+            if step in bucket:
+                bucket.remove(step)
+            if not bucket:
+                del self._by_key[key]
+
+
 class ModelGuard:
     """Runs Gate scans on the content of model requests and responses.
 
@@ -942,11 +1030,22 @@ class ModelGuard:
         self._definitions: "OrderedDict[str, Tuple[float, Optional[str]]]" = OrderedDict()
         self._quarantined: Dict[str, Tuple[float, str]] = {}
         self._lock = threading.Lock()
+        # Tool calls from model answers and results on their way to the agent, by session.
+        self._steps = _Steps()
 
     # -- one scan ---------------------------------------------------------------------------
 
-    def _decide(self, label: str, scan: Callable[[], Any], verdict: Verdict) -> Optional[str]:
-        """Run one scan; return the block reason, or ``None`` when allowed."""
+    def _reason(self, decision: Any) -> Optional[str]:
+        """The block reason a decision gives, or ``None`` when it allows."""
+        if decision.blocked:
+            return decision.message or "blocked by policy"
+        if decision.fail_open and self.fail_closed:
+            return "Gödel Gate could not check this content"
+        return None
+
+    def _check(self, label: str, scan: Callable[[], Any], verdict: Verdict) -> Tuple[Optional[str], Any]:
+        """Run one scan; return the block reason (``None`` when allowed) and the Console's decision
+        (``None`` when the scan failed)."""
         try:
             decision = scan()
         except (GgateBlockedError, GgateAgentContainedError) as exc:
@@ -954,19 +1053,42 @@ class ModelGuard:
         except Exception as exc:  # noqa: BLE001 - a failed scan is a fail-open decision
             logger.warning("ggate: %s scan failed: %s", label, exc)
             verdict.decisions.append((label, exc))
-            return "Gödel Gate could not check this content" if self.fail_closed else None
+            return ("Gödel Gate could not check this content" if self.fail_closed else None), None
         verdict.decisions.append((label, decision))
-        if decision.blocked:
-            return decision.message or "blocked by policy"
-        if decision.fail_open and self.fail_closed:
-            return "Gödel Gate could not check this content"
-        return None
+        return self._reason(decision), decision
 
-    def _parallel(self, jobs: List[Tuple[str, Callable[[], Any]]], verdict: Verdict) -> List[Optional[str]]:
+    def _decide(self, label: str, scan: Callable[[], Any], verdict: Verdict) -> Optional[str]:
+        """Run one scan; return the block reason, or ``None`` when allowed."""
+        return self._check(label, scan, verdict)[0]
+
+    def _parallel(self, jobs: List[Tuple[str, Callable[[], Any]]], verdict: Verdict) -> List[Tuple[Optional[str], Any]]:
         if len(jobs) <= 1:
-            return [self._decide(label, job, verdict) for label, job in jobs]
+            return [self._check(label, job, verdict) for label, job in jobs]
         with ThreadPoolExecutor(max_workers=min(_MAX_PARALLEL_SCANS, len(jobs))) as pool:
-            return list(pool.map(lambda pair: self._decide(pair[0], pair[1], verdict), jobs))
+            return list(pool.map(lambda pair: self._check(pair[0], pair[1], verdict), jobs))
+
+    # -- tool steps seen on two paths -----------------------------------------------------------
+
+    @staticmethod
+    def _answered(decision: Any) -> bool:
+        # A verdict the Console could not reach is not reused: the next sighting asks again.
+        return decision is not None and not getattr(decision, "fail_open", False)
+
+    def _reusable(self) -> bool:
+        # Under a Kill Switch lock every step goes to the Console, so a release is seen at once.
+        return not getattr(self.client, "contained", False)
+
+    def take_tool_call(self, name: str, arguments: Any, *, session_id: Optional[str]) -> Optional[Tuple[Any, Optional[str]]]:
+        """``(decision, call_id)`` when this call was already checked in a model's answer in this
+        session, for a call seen again on its way to the tool (an MCP ``tools/call``). ``None``
+        otherwise. ``name`` is the model-facing tool name. Each checked call is taken once."""
+        return self._steps.take(_call_keys(session_id, name, arguments)) if self._reusable() else None
+
+    def remember_tool_result(self, call_id: Optional[str], text: str, decision: Any, *, session_id: Optional[str]) -> None:
+        """Remember a result checked on its way to the agent (an MCP response), so the same result
+        in the agent's next model request keeps this verdict instead of being recorded again."""
+        if self._answered(decision):
+            self._steps.put(_result_keys(session_id, call_id, text), decision)
 
     def _say(self, reason: str) -> str:
         return self.notice.format(reason=reason)
@@ -1029,33 +1151,27 @@ class ModelGuard:
             entry = self._quarantined.get(name)
             return entry[1] if entry and entry[0] >= time.monotonic() else None
 
-    def _scan_definition(self, definition: ToolDefinition, meta: Dict[str, Any], verdict: Verdict) -> Optional[str]:
+    def _scan_definition(self, definition: ToolDefinition, meta: Dict[str, Any], verdict: Verdict, definition_stamp: Optional[Stamp] = None) -> Optional[str]:
         """Scan one tool definition the model has not been offered recently; cache the verdict."""
         server, tool = self.tool_name(definition.name)
-        outcome: List[Any] = []
-
-        def scan():
-            try:
-                decision = self.client.scan_tool_result(
-                    tool, definition.text, server=server, wait=True, before_delivery=True, enforce=False, **meta
-                )
-            except (GgateBlockedError, GgateAgentContainedError) as exc:
-                outcome.append(exc.decision)
-                raise
-            except Exception:
-                outcome.append(None)
-                raise
-            outcome.append(decision)
-            return decision
-
-        reason = self._decide(f"tool_definition:{definition.name}", scan, verdict)
-        decision = outcome[0] if outcome else None
-        # A verdict the Console could not reach is not remembered: the next request asks again.
-        if decision is not None and not getattr(decision, "fail_open", False):
+        reason, decision = self._check(
+            f"tool_definition:{definition.name}",
+            lambda: self.client.scan_tool_result(
+                tool, definition.text, server=server, stamp=definition_stamp, wait=True, before_delivery=True, enforce=False, **meta
+            ),
+            verdict,
+        )
+        if self._answered(decision):
             self._remember_definition(self._definition_key(definition), definition.name, reason)
         return reason
 
     # -- requests ---------------------------------------------------------------------------
+
+    def _take_result(self, result: ToolResult, meta: Dict[str, Any]) -> Any:
+        """The verdict a result already got on its way to the agent, or ``None`` to scan it."""
+        if not self._reusable():
+            return None
+        return self._steps.take(_result_keys(meta.get("session_id"), result.call_id, result.text))
 
     def check_request(self, fmt: str, body: Dict[str, Any], **metadata) -> Verdict:
         """Scan a model request: the new prompt (blocks the call), tool results (withheld) and
@@ -1064,18 +1180,33 @@ class ModelGuard:
         turn = wire.read_request(body)
         meta = _meta(turn.model, turn.conversation_key, metadata)
         verdict = Verdict()
-        jobs: List[Tuple[str, Callable[[], Any]]] = []
-        if turn.prompt.strip():
-            jobs.append(("prompt", lambda: self.client.scan_prompt(turn.prompt, enforce=False, **meta)))
+        prompt = bool(turn.prompt.strip())
         results = turn.tool_results if self.scan_tool_results else []
-        for result in results:
+        # A result checked on its way to the agent (the MCP response, through the same gateway)
+        # keeps that verdict and is not recorded a second time.
+        known = [self._take_result(result, meta) for result in results]
+        quarantine, fresh = self._sort_definitions(wire.read_tools(body)) if self.scan_tool_definitions else ([], [])
+        # Stamped in the order the conversation has them, before the scans run concurrently: the
+        # results answering the model's last calls, then the user's new text (the definitions
+        # offered with it are stamped next, in _scan_request).
+        result_stamps = [stamp() if decision is None else None for decision in known]
+        prompt_stamp = stamp() if prompt else None
+        jobs: List[Tuple[str, Callable[[], Any]]] = []
+        if prompt:
+            jobs.append(("prompt", lambda: self.client.scan_prompt(turn.prompt, enforce=False, stamp=prompt_stamp, **meta)))
+        for result, decision, result_stamp in zip(results, known, result_stamps):
+            if decision is not None:
+                verdict.decisions.append((f"tool_result:{result.name}", decision))
+                continue
             jobs.append(
                 (
                     f"tool_result:{result.name}",
-                    lambda result=result: self.client.scan_tool_result(
+                    lambda result=result, result_stamp=result_stamp: self.client.scan_tool_result(
                         self.tool_name(result.name)[1],
                         result.text,
                         server=self.tool_name(result.name)[0],
+                        call_id=result.call_id,
+                        stamp=result_stamp,
                         wait=True,
                         before_delivery=True,
                         enforce=False,
@@ -1083,14 +1214,14 @@ class ModelGuard:
                     ),
                 )
             )
-        quarantine, fresh = self._sort_definitions(wire.read_tools(body)) if self.scan_tool_definitions else ([], [])
-        reasons = self._scan_request(jobs, fresh, meta, verdict, quarantine)
-        prompt_reason = reasons[0] if turn.prompt.strip() else None
+        checks = self._scan_request(jobs, fresh, meta, verdict, quarantine)
+        prompt_reason = checks[0][0] if prompt else None
         if prompt_reason:
             verdict.blocked = True
             verdict.reason = prompt_reason
             return verdict
-        result_reasons = reasons[len(reasons) - len(results):] if results else []
+        scanned = iter(checks[1:] if prompt else checks)
+        result_reasons = [self._reason(decision) if decision is not None else next(scanned)[0] for decision in known]
         withheld = [(result, reason) for result, reason in zip(results, result_reasons) if reason]
         if withheld or quarantine:
             changed = copy.deepcopy(body)
@@ -1139,19 +1270,24 @@ class ModelGuard:
             self._scan_request([], fresh, _meta(None, None, metadata), Verdict(), quarantine)
         return quarantine
 
-    def _scan_request(self, jobs, fresh, meta, verdict, quarantine) -> List[Optional[str]]:
+    def _scan_request(self, jobs, fresh, meta, verdict, quarantine) -> List[Tuple[Optional[str], Any]]:
         """Run the prompt and tool-result scans alongside the fresh definition scans.
 
-        Returns the reasons for ``jobs`` in order; blocked definitions are added to ``quarantine``.
+        Returns ``(reason, decision)`` for ``jobs`` in order; blocked definitions are added to
+        ``quarantine``. The definitions are stamped here, after whatever the caller stamped.
         """
         if not fresh:
             return self._parallel(jobs, verdict)
-        run: List[Callable[[], Optional[str]]] = [lambda pair=pair: self._decide(pair[0], pair[1], verdict) for pair in jobs]
-        run += [lambda definition=definition: self._scan_definition(definition, meta, verdict) for definition in fresh]
+        stamps = [stamp() for _ in fresh]
+        run: List[Callable[[], Tuple[Optional[str], Any]]] = [lambda pair=pair: self._check(pair[0], pair[1], verdict) for pair in jobs]
+        run += [
+            lambda definition=definition, definition_stamp=definition_stamp: (self._scan_definition(definition, meta, verdict, definition_stamp), None)
+            for definition, definition_stamp in zip(fresh, stamps)
+        ]
         with ThreadPoolExecutor(max_workers=min(_MAX_PARALLEL_SCANS, len(run))) as pool:
-            reasons = list(pool.map(lambda job: job(), run))
-        quarantine.extend((definition.name, reason) for definition, reason in zip(fresh, reasons[len(jobs):]) if reason)
-        return reasons[: len(jobs)]
+            checks = list(pool.map(lambda job: job(), run))
+        quarantine.extend((definition.name, reason) for definition, (reason, _) in zip(fresh, checks[len(jobs):]) if reason)
+        return checks[: len(jobs)]
 
     def blocked_body(self, fmt: str, request_body: Dict[str, Any], reason: str, *, stream: Optional[bool] = None):
         """The synthetic reply sent instead of a blocked model call (a dict, or SSE text)."""
@@ -1175,20 +1311,26 @@ class ModelGuard:
         for call, reason in held:
             logger.info("ggate: dropped a call to quarantined tool %s: %s", call.name, reason)
             verdict.decisions.append((f"tool_call:{call.name}", reason))
-        for call in calls:
+        scan_text = self.scan_responses and bool(completion.text.strip())
+        # Stamped in turn order before the scans run concurrently: the tool calls, then the text
+        # (the order the Console gives the steps of one model call it reads from telemetry).
+        call_stamps = [stamp() for _ in calls]
+        text_stamp = stamp() if scan_text else None
+        for call, call_stamp in zip(calls, call_stamps):
             jobs.append(
                 (
                     f"tool_call:{call.name}",
-                    lambda call=call: self.client.scan_tool_call(
+                    lambda call=call, call_stamp=call_stamp: self.client.scan_tool_call(
                         self.tool_name(call.name)[1],
                         input_summary=call.arguments,
                         server=self.tool_name(call.name)[0],
+                        call_id=call.call_id,
+                        stamp=call_stamp,
                         enforce=False,
                         **meta,
                     ),
                 )
             )
-        scan_text = self.scan_responses and bool(completion.text.strip())
         if scan_text:
             jobs.append(
                 (
@@ -1200,11 +1342,17 @@ class ModelGuard:
                         before_delivery=True,
                         stop_reason=completion.stop_reason,
                         tool_calls=len(calls) or None,
+                        stamp=text_stamp,
                         **meta,
                     ),
                 )
             )
-        reasons = self._parallel(jobs, verdict)
+        checks = self._parallel(jobs, verdict)
+        # Remembered, so the same call on its way to the tool keeps this verdict and is recorded once.
+        for call, (_, decision) in zip(calls, checks):
+            if self._answered(decision):
+                self._steps.put(_call_keys(meta.get("session_id"), call.name, call.arguments), (decision, call.call_id))
+        reasons = [reason for reason, _ in checks]
         text_reason = reasons[-1] if scan_text else None
         call_reasons = [reason for _, reason in held] + reasons[: len(calls)]
         calls = [call for call, _ in held] + calls
@@ -1245,7 +1393,8 @@ class ModelGuard:
 
 
 def _meta(model: Optional[str], conversation_key: Optional[str], metadata: Dict[str, Any]) -> Dict[str, Any]:
-    meta = {k: v for k, v in metadata.items() if v is not None}
+    # A stamp and a call id belong to one step: the guard sets them per scan.
+    meta = {k: v for k, v in metadata.items() if v is not None and k not in ("stamp", "call_id")}
     if model and "model" not in meta:
         meta["model"] = model
     if conversation_key:

@@ -1,7 +1,7 @@
 import unittest
 
 from ggate.core.config import Config
-from ggate.core.event import RuntimeEventBuilder
+from ggate.core.event import RuntimeEventBuilder, event_context, stamp
 
 
 class EventTests(unittest.TestCase):
@@ -44,6 +44,33 @@ class EventTests(unittest.TestCase):
         self.assertEqual(event["identity"]["agent_source"], "agent-framework")
         self.assertEqual(event["collector"]["labels"]["framework"], "langgraph")
         self.assertEqual(event["source"]["client"], "langgraph")
+
+    def test_events_are_numbered_in_capture_order(self):
+        """`session.seq` orders events captured in the same millisecond; the Console keeps it."""
+        builder = RuntimeEventBuilder(Config.from_values(mode="sync"))
+        events = [builder.prompt("hello")[0], builder.tool_call("t", input_summary={})[0], builder.response("done")[0]]
+
+        seqs = [event["session"]["seq"] for event in events]
+        self.assertEqual(seqs, sorted(set(seqs)))
+        # Microseconds since the epoch, the Console's own scale, so numbers from a restarted
+        # process (or from the Console, for older SDKs) stay comparable.
+        self.assertGreater(seqs[0], 1_700_000_000_000_000)
+        self.assertEqual([e["timestamp"] for e in events], sorted(e["timestamp"] for e in events))
+
+    def test_a_reserved_stamp_and_call_id_are_used(self):
+        builder = RuntimeEventBuilder(Config.from_values(mode="sync"))
+        first, second = stamp(), stamp()
+        late, _ = builder.tool_result("t", "out", call_id="call_1", stamp=second)
+        early, _ = builder.tool_call("t", input_summary={}, call_id="call_1", stamp=first)
+
+        self.assertLess(early["session"]["seq"], late["session"]["seq"])
+        self.assertEqual((late["timestamp"], late["session"]["seq"]), (second.timestamp, second.seq))
+        self.assertEqual(early["session"]["call_id"], "call_1")
+        self.assertNotIn("stamp", late["session"])
+        # A call id belongs to one step, never to a scope.
+        with event_context(call_id="scoped"):
+            prompt, _ = builder.prompt("hello")
+        self.assertNotIn("call_id", prompt["session"])
 
     def test_session_carries_only_established_correlation(self):
         builder = RuntimeEventBuilder(Config.from_values(mode="sync"))

@@ -14,9 +14,10 @@ payload (``RuntimeEvent::fill_derived``). Sending them again would be a second s
 truth for the same fact, and a chance for the two to disagree.
 
 What stays is what only this process knows and the Console reads: the event id (also the
-retry idempotency key), the client-side timestamp, identity and seat user, session and
-correlation ids the caller supplied, and the collector metadata the fleet registry is
-reconciled from — SDK name and version, platform, framework.
+retry idempotency key), the client-side timestamp and order number (``session.seq``), identity
+and seat user, session and correlation ids the caller supplied, the tool call id that pairs a
+call with its result, and the collector metadata the fleet registry is reconciled from — SDK
+name and version, platform, framework.
 """
 
 from __future__ import annotations
@@ -26,6 +27,8 @@ import hashlib
 import mimetypes
 import os
 import platform
+import threading
+import time
 import uuid
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -134,8 +137,37 @@ def attachment_from_path(path: str | os.PathLike[str], *, source: str = "upload"
     )
 
 
-def _now() -> str:
-    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+@dataclass(frozen=True)
+class Stamp:
+    """When an event was captured (``timestamp``) and its order number (``session.seq``)."""
+
+    timestamp: str
+    seq: int
+
+
+_stamp_lock = threading.Lock()
+_last_seq = 0
+
+
+def stamp() -> Stamp:
+    """The capture time and order number of the next event, read together.
+
+    The Console orders a session by ``(timestamp, seq)`` and keeps timestamps to the millisecond,
+    so the order number is what orders two events captured in the same millisecond, however their
+    requests arrive. It follows the Console's own rule: the Unix time in microseconds, or one more
+    than the last number handed out when that is larger. Numbers grow strictly in capture order in
+    this process, and continue above an earlier run's as long as the clock did not step back.
+
+    A caller that captures several steps at once and scans them concurrently takes their stamps in
+    the order the steps happened and passes each to its scan as ``stamp=``.
+    """
+    global _last_seq
+    with _stamp_lock:
+        now = time.time_ns() // 1000
+        seq = max(now, _last_seq + 1)
+        _last_seq = seq
+    moment = datetime.fromtimestamp(now // 1_000_000, timezone.utc).replace(microsecond=now % 1_000_000)
+    return Stamp(moment.isoformat(timespec="microseconds").replace("+00:00", "Z"), seq)
 
 
 def _clean_dict(data: Mapping[str, Any]) -> Dict[str, Any]:
@@ -370,6 +402,9 @@ class RuntimeEventBuilder:
         return self._event("pre", payload, primary_text=url, **metadata)
 
     def _event(self, phase: str, payload: Dict[str, Any], *, primary_text: str, **metadata):
+        captured = metadata.pop("stamp", None) or stamp()
+        # A tool call id belongs to one call and its result, never to a whole scope.
+        call_id = metadata.pop("call_id", None)
         merged = dict(_context.get())
         merged.update({k: v for k, v in metadata.items() if v is not None or k == "user"})
         framework = str(merged.get("framework", "generic"))
@@ -385,7 +420,7 @@ class RuntimeEventBuilder:
 
         event = {
             "id": str(uuid.uuid4()),
-            "timestamp": _now(),
+            "timestamp": captured.timestamp,
             "phase": phase,
             "identity": _clean_dict(
                 {
@@ -409,6 +444,10 @@ class RuntimeEventBuilder:
                     "agent_id": merged.get("agent_id"),
                     "agent_type": merged.get("agent_type"),
                     "session_id": merged.get("session_id") or _DEFAULT_SESSION_ID,
+                    # Numbered when captured, so the Console keeps this process's order instead
+                    # of numbering events as their requests arrive.
+                    "seq": captured.seq,
+                    "call_id": str(call_id) if call_id else None,
                     # Only a correlation the caller actually established. A fresh per-event UUID
                     # would correlate one event with itself and fill the Console's correlation
                     # column with noise.
