@@ -18,6 +18,13 @@ Inference targets (``/inference/...``)
     blocked tool result is withheld from the model. The model's tool calls and text are scanned
     before the agent receives them; blocked tool calls are dropped and blocked text is replaced.
 
+An agent that reaches both its model and its tools through the gateway passes every tool step
+through twice: a call in the model's answer and again in ``tools/call``, a result in the MCP
+response and again in the agent's next model request. Each is checked and recorded once: the
+second sighting keeps the first verdict, and the call and its result carry the model's call id.
+This holds within one Lambda execution environment, which is where one agent's calls usually
+land; a step that reaches another environment is checked there again.
+
 Configuration (Lambda environment):
 
 ``GGATE_CONSOLE_URL``          Console URL (required)
@@ -324,7 +331,8 @@ def _mcp(mcp: Dict[str, Any], context) -> Dict[str, Any]:
     full_name = params.get("name") or "tool"
     server, tool = _split_tool(full_name)
     meta = _metadata(request, context)
-    _recent.put((meta.get("session_id"), json.dumps(body.get("id"))), {"tool": tool, "server": server, "meta": meta})
+    call = {"tool": tool, "server": server, "meta": meta}
+    _recent.put((meta.get("session_id"), json.dumps(body.get("id"))), call)
     client = _client(_agent_name(request))
     guard = _guard(client)
     quarantined = guard.quarantine_reason(full_name)
@@ -334,18 +342,25 @@ def _mcp(mcp: Dict[str, Any], context) -> Dict[str, Any]:
             "interceptorOutputVersion": OUTPUT_VERSION,
             "mcp": {"transformedGatewayResponse": {"statusCode": 200, "body": _tool_error(body.get("id"), guard._say(quarantined))}},
         }
-    verdict = llm.Verdict()
-    reason = guard._decide(
-        f"tool_call:{tool}",
-        lambda: client.scan_tool_call(
-            tool,
-            input_summary=json.dumps(params.get("arguments") or {}, ensure_ascii=False, default=str),
-            server=server,
-            enforce=False,
-            **meta,
-        ),
-        verdict,
-    )
+    arguments = params.get("arguments") or {}
+    # The call the model just asked for, already checked in its answer through this gateway: it
+    # keeps that verdict, is not recorded twice, and its result carries the model's call id.
+    seen = guard.take_tool_call(full_name, arguments, session_id=meta.get("session_id"))
+    if seen is not None:
+        decision, call["call_id"] = seen
+        reason = guard._reason(decision)
+    else:
+        reason = guard._decide(
+            f"tool_call:{tool}",
+            lambda: client.scan_tool_call(
+                tool,
+                input_summary=json.dumps(arguments, ensure_ascii=False, default=str),
+                server=server,
+                enforce=False,
+                **meta,
+            ),
+            llm.Verdict(),
+        )
     if reason:
         logger.info("ggate blocked tool call %s: %s", full_name, reason)
         return {
@@ -386,6 +401,9 @@ def _mcp_response(request: Dict[str, Any], response: Dict[str, Any], context) ->
         meta = {**remembered["meta"], **meta}
     else:
         server, tool = None, "tool"
+    # The model's id for this call, when the call matched one in its answer (JSON-RPC ids repeat
+    # across connections, so only a remembered call to this same tool counts).
+    call_id = remembered.get("call_id") if remembered and (remembered["server"], remembered["tool"]) == (server, tool) else None
     if result.get("isError") and any("Blocked by Gödel Gate" in (part.get("text") or "") for part in result.get("content") or []):
         return passthrough  # our own block reply
     text = llm._text_of(result.get("content"))
@@ -395,14 +413,15 @@ def _mcp_response(request: Dict[str, Any], response: Dict[str, Any], context) ->
         return passthrough
     client = _client(_agent_name(request))
     guard = _guard(client)
-    verdict = llm.Verdict()
-    reason = guard._decide(
+    reason, decision = guard._check(
         f"tool_result:{tool}",
         lambda: client.scan_tool_result(
-            tool, text, kind="mcp", server=server, wait=True, before_delivery=True, enforce=False, **meta
+            tool, text, kind="mcp", server=server, call_id=call_id, wait=True, before_delivery=True, enforce=False, **meta
         ),
-        verdict,
+        llm.Verdict(),
     )
+    # The agent hands this result to the model next: that request keeps this verdict.
+    guard.remember_tool_result(call_id, text, decision, session_id=meta.get("session_id"))
     if reason:
         logger.info("ggate withheld result of %s: %s", tool, reason)
         return {

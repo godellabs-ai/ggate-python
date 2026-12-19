@@ -251,6 +251,87 @@ class InterceptorTests(unittest.TestCase):
                     gw.handler(event, self.context)
 
 
+class BothPathsTests(unittest.TestCase):
+    """An agent whose model and tools both go through the gateway: each step is recorded once."""
+
+    AUTH = token({"sub": "abc", "username": "dana"})
+
+    def setUp(self):
+        InterceptorTests.setUp(self)
+
+    def model_request(self, messages):
+        return {"http": {"gatewayRequest": {
+            "path": "/inference/v1/chat/completions", "httpMethod": "POST",
+            "headers": {"Content-Type": "application/json", "Authorization": self.AUTH},
+            "body": b64({"model": "openai/gpt-5-mini", "messages": messages}),
+        }}}
+
+    def model_answer(self, calls):
+        reply = {"model": "gpt-5-mini", "choices": [{"message": {"role": "assistant", "tool_calls": calls}, "finish_reason": "tool_calls"}]}
+        return {"http": {"gatewayRequest": None, "gatewayResponse": {"statusCode": 200, "body": b64(reply)}}}
+
+    def tool_call(self, arguments, rpc_id):
+        return {"mcp": {"gatewayRequest": {"path": "/mcp", "httpMethod": "POST", "headers": {"Authorization": self.AUTH},
+            "body": {"jsonrpc": "2.0", "id": rpc_id, "method": "tools/call", "params": {"name": "orders___get_order", "arguments": arguments}}}}}
+
+    def tool_result(self, text, rpc_id):
+        return {"mcp": {"gatewayRequest": {"path": "/mcp", "httpMethod": "POST", "headers": {"Authorization": self.AUTH},
+            "body": {"jsonrpc": "2.0", "id": rpc_id, "method": "tools/call", "params": {"name": "orders___get_order"}}},
+            "gatewayResponse": {"statusCode": 200, "body": {"jsonrpc": "2.0", "id": rpc_id, "result": {"content": [{"type": "text", "text": text}]}}}}}
+
+    CALL = {"id": "call_1", "type": "function", "function": {"name": "orders___get_order", "arguments": '{"order_id":"SO-1"}'}}
+
+    def test_a_call_and_its_result_are_recorded_once_with_the_model_call_id(self):
+        gw.handler(self.model_request([{"role": "user", "content": "Where is SO-1?"}]), self.context)
+        gw.handler(self.model_answer([self.CALL]), self.context)
+        # The MCP client re-serializes the arguments; it is still the same call.
+        out = gw.handler(self.tool_call({"order_id": "SO-1"}, 7), self.context)
+        self.assertIn("transformedGatewayRequest", out["mcp"])
+        gw.handler(self.tool_result('{"order_id": "SO-1", "status": "paid"}', 7), self.context)
+        follow_up = [
+            {"role": "user", "content": "Where is SO-1?"},
+            {"role": "assistant", "tool_calls": [self.CALL]},
+            {"role": "tool", "tool_call_id": "call_1", "content": '{"order_id": "SO-1", "status": "paid"}'},
+        ]
+        self.assertEqual(gw.handler(self.model_request(follow_up), self.context)["http"], {})
+
+        steps = [(e["payload"]["surface"], e["session"].get("call_id")) for e in self.transport.scans]
+        self.assertEqual(steps, [("prompt", None), ("mcp_tool", "call_1"), ("tool_result", "call_1")])
+        seqs = [e["session"]["seq"] for e in self.transport.scans]
+        self.assertEqual(seqs, sorted(seqs))
+
+    def test_a_blocked_call_stays_blocked_on_its_way_to_the_tool(self):
+        gw.handler(self.model_request([{"role": "user", "content": "Where is SO-1?"}]), self.context)
+        blocked = {**self.CALL, "function": {"name": "orders___get_order", "arguments": '{"order_id":"BLOCKME"}'}}
+        gw.handler(self.model_answer([blocked]), self.context)
+        out = gw.handler(self.tool_call({"order_id": "BLOCKME"}, 7), self.context)
+        self.assertTrue(out["mcp"]["transformedGatewayResponse"]["body"]["result"]["isError"])
+        self.assertEqual([e["payload"]["surface"] for e in self.transport.scans], ["prompt", "mcp_tool"])
+
+    def test_each_checked_call_is_taken_once(self):
+        gw.handler(self.model_request([{"role": "user", "content": "Where is SO-1?"}]), self.context)
+        gw.handler(self.model_answer([self.CALL]), self.context)
+        gw.handler(self.tool_call({"order_id": "SO-1"}, 7), self.context)
+        # A second call the model did not ask for in this answer is the agent's own: it is checked.
+        gw.handler(self.tool_call({"order_id": "SO-1"}, 8), self.context)
+        calls = [e for e in self.transport.scans if e["payload"]["surface"] == "mcp_tool"]
+        self.assertEqual([c["session"].get("call_id") for c in calls], ["call_1", None])
+
+    def test_a_result_the_agent_changed_is_checked_again(self):
+        gw.handler(self.model_request([{"role": "user", "content": "Where is SO-1?"}]), self.context)
+        gw.handler(self.tool_call({"order_id": "SO-1"}, 7), self.context)  # not from a model answer
+        gw.handler(self.tool_result("paid", 7), self.context)
+        follow_up = [
+            {"role": "user", "content": "Where is SO-1?"},
+            {"role": "assistant", "tool_calls": [self.CALL]},
+            {"role": "tool", "tool_call_id": "call_1", "content": "paid, but also BLOCKME"},
+        ]
+        out = gw.handler(self.model_request(follow_up), self.context)
+        self.assertIn("transformedGatewayRequest", out["http"])
+        results = [e for e in self.transport.scans if e["payload"]["surface"] == "tool_result"]
+        self.assertEqual(len(results), 2)
+
+
 if __name__ == "__main__":
     unittest.main()
 

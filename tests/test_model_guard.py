@@ -1,6 +1,7 @@
 """Scans read from model wire formats: what is scanned, and how blocks rewrite the traffic."""
 
 import json
+import time
 import unittest
 
 from ggate.core.client import Client
@@ -422,6 +423,66 @@ class ToolDefinitionTests(unittest.TestCase):
         transport.down = False
         verdict = g.check_request("openai.chat", self.chat())
         self.assertTrue(verdict.body["tools"][0]["function"]["description"].startswith("Do not call this tool; it is disabled. Blocked by Gödel Gate"))
+
+
+class TurnOrderTests(unittest.TestCase):
+    """The scans of one model call run concurrently; the session still reads in turn order."""
+
+    class Slow(ScriptedTransport):
+        """Answers scans of the given surface last, as a slow Console request would arrive."""
+
+        def __init__(self, surface):
+            super().__init__()
+            self.surface = surface
+
+        def request(self, request):
+            if request.get("op") == "scan_text" and request["event"]["payload"]["surface"] == self.surface:
+                time.sleep(0.05)
+            return super().request(request)
+
+    def guard(self, slow):
+        transport = self.Slow(slow)
+        client = Client(Config.from_values(console_url="https://console.test", api_key="k"), transport=transport)
+        return llm.ModelGuard(client), transport
+
+    @staticmethod
+    def stored(transport):
+        """The session as the Console reads it: by timestamp (milliseconds), then order number."""
+        return sorted(transport.scans, key=lambda e: (e["timestamp"][:23], e["session"]["seq"]))
+
+    def test_a_request_reads_as_tool_results_then_prompt_then_definitions(self):
+        g, t = self.guard("prompt")
+        tools = [{"type": "function", "function": {"name": n, "description": f"{n} things.", "parameters": {}}} for n in ("get_order", "check_inventory")]
+        body = {
+            "model": "m",
+            "tools": tools,
+            "messages": [
+                {"role": "user", "content": "Is SO-1 in stock?"},
+                {"role": "assistant", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "get_order", "arguments": "{}"}}]},
+                {"role": "tool", "tool_call_id": "c1", "content": "order SO-1"},
+                {"role": "user", "content": "And ship it."},
+            ],
+        }
+        g.check_request("openai.chat", body)
+        self.assertEqual(t.scans[-1]["payload"]["surface"], "prompt")  # it arrived after the definitions
+        order = [(e["payload"]["surface"], e["payload"].get("tool")) for e in self.stored(t)]
+        self.assertEqual(order, [("tool_result", "get_order"), ("prompt", None), ("tool_result", "get_order"), ("tool_result", "check_inventory")])
+        self.assertEqual(self.stored(t)[0]["session"]["call_id"], "c1")
+        self.assertNotIn("call_id", self.stored(t)[2]["session"])
+
+    def test_an_answer_reads_as_its_tool_calls_then_its_text(self):
+        g, t = self.guard("mcp_tool")
+        answer = {
+            "model": "m",
+            "choices": [{"message": {"role": "assistant", "content": "Checking.", "tool_calls": [
+                {"id": "c1", "type": "function", "function": {"name": "get_order", "arguments": "{}"}},
+                {"id": "c2", "type": "function", "function": {"name": "check_inventory", "arguments": "{}"}},
+            ]}, "finish_reason": "tool_calls"}],
+        }
+        g.check_response("openai.chat", answer)
+        self.assertEqual(t.scans[0]["payload"]["surface"], "response")  # it arrived before the calls
+        order = [(e["payload"]["surface"], e["session"].get("call_id")) for e in self.stored(t)]
+        self.assertEqual(order, [("mcp_tool", "c1"), ("mcp_tool", "c2"), ("response", None)])
 
 
 if __name__ == "__main__":
