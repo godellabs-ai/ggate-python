@@ -45,7 +45,7 @@ Build Python wheel and source distribution packages, verify embedded versions
 and SHA256SUMS, and upload the assets to a GitHub release.
 
 Arguments:
-  <release-tag>          Release tag or version (e.g. v0.7.1 or 0.7.1; normalized to v<version>)
+  <release-tag>          Release tag or version (e.g. v0.7.2 or 0.7.2; normalized to v<version>)
 
 Options:
   --repo OWNER/REPO      GitHub repository (default: inferred from origin, else godellabs-ai/ggate-python)
@@ -485,7 +485,7 @@ main() {
     version="${BASH_REMATCH[1]}"
     tag="v${version}"
   else
-    die "invalid release tag '$raw_tag' (expected e.g. v0.7.1 or 0.7.1)"
+    die "invalid release tag '$raw_tag' (expected e.g. v0.7.2 or 0.7.2)"
   fi
 
   if [ -z "$repo" ]; then
