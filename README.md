@@ -14,7 +14,7 @@ The Node.js SDK is [godellabs-ai/ggate-node](https://github.com/godellabs-ai/gga
 
 ## Release compatibility
 
-SDK **0.7.2** targets Gödel Gate Console **0.7.2**.
+SDK **0.8.0** targets Gödel Gate Console **0.8.0**.
 Install a release tag rather than the moving default branch. Keep the SDK release selected by your Console when maintaining an older deployment.
 SDK patch releases may advance independently within **0.7.x**. Keep an older SDK release for an older Console and validate minor upgrades together.
 
@@ -87,7 +87,7 @@ to nested explicit scans and is isolated between concurrent turns.
 ## Install
 
 ```bash
-python -m pip install "ggate @ git+https://github.com/godellabs-ai/ggate-python.git@v0.7.2"
+python -m pip install "ggate @ git+https://github.com/godellabs-ai/ggate-python.git@v0.8.0"
 ```
 
 The core package has no dependencies. Framework adapters import the framework you already use;
