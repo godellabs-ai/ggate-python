@@ -67,6 +67,8 @@ class OpenAIChatTests(unittest.TestCase):
         self.assertEqual(surfaces(t), ["tool_result"])
         self.assertEqual(t.scans[0]["payload"]["tool"], "weather")
         self.assertEqual(t.scans[0]["payload"]["output"], "sunny")
+        # The model's call, earlier in the same request, gives the result its arguments.
+        self.assertEqual(t.scans[0]["payload"]["input"], {"city": "Paris"})
 
     def test_blocked_tool_result_is_withheld_and_the_call_goes_on(self):
         g, _ = guard()
@@ -157,13 +159,14 @@ class ResponsesTests(unittest.TestCase):
             "model": "gpt-5-mini",
             "input": [
                 {"role": "user", "content": [{"type": "input_text", "text": "order status?"}]},
-                {"type": "function_call", "call_id": "f1", "name": "get_order", "arguments": "{}"},
+                {"type": "function_call", "call_id": "f1", "name": "get_order", "arguments": '{"order_id": "SO-1"}'},
                 {"type": "function_call_output", "call_id": "f1", "output": "BLOCKME shipped"},
             ],
         }
         verdict = g.check_request("openai.responses", body)
         self.assertEqual(surfaces(t), ["tool_result"])
         self.assertEqual(t.scans[0]["payload"]["tool"], "get_order")
+        self.assertEqual(t.scans[0]["payload"]["input"], {"order_id": "SO-1"})
         self.assertIn("Blocked by Gödel Gate", verdict.body["input"][2]["output"])
 
     def test_string_input_is_the_prompt(self):
@@ -202,6 +205,7 @@ class AnthropicTests(unittest.TestCase):
         }
         verdict = g.check_request("anthropic.messages", body)
         self.assertEqual(surfaces(t), ["tool_result"])
+        self.assertEqual(t.scans[0]["payload"]["input"], {"p": "x"})
         block = verdict.body["messages"][2]["content"][0]
         self.assertTrue(block["is_error"])
         self.assertIn("Blocked by Gödel Gate", block["content"])
@@ -227,7 +231,7 @@ class ConverseTests(unittest.TestCase):
             "modelId": "anthropic.claude",
             "messages": [
                 {"role": "user", "content": [{"text": "check order"}]},
-                {"role": "assistant", "content": [{"toolUse": {"toolUseId": "u1", "name": "get_order", "input": {}}}]},
+                {"role": "assistant", "content": [{"toolUse": {"toolUseId": "u1", "name": "get_order", "input": {"order_id": 7}}}]},
                 {"role": "user", "content": [{"toolResult": {"toolUseId": "u1", "content": [{"json": {"note": "BLOCKME"}}]}}]},
             ],
         }
@@ -235,6 +239,7 @@ class ConverseTests(unittest.TestCase):
         result = verdict.body["messages"][2]["content"][0]["toolResult"]
         self.assertEqual(result["status"], "error")
         self.assertEqual(t.scans[0]["payload"]["tool"], "get_order")
+        self.assertEqual(t.scans[0]["payload"]["input"], {"order_id": 7})
         response = {
             "output": {"message": {"role": "assistant", "content": [{"toolUse": {"toolUseId": "u2", "name": "refund", "input": {"x": "BLOCKME"}}}]}},
             "stopReason": "tool_use",

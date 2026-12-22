@@ -79,6 +79,9 @@ class ToolResult:
     text: str
     #: Where the result sits in the request body, so it can be withheld in place.
     ref: Tuple[Any, ...] = ()
+    #: The arguments of the call this answers, from the model's earlier turn in the same request:
+    #: sent with the result so the Console can name the record the call read.
+    arguments: Any = None
 
 
 @dataclass
@@ -290,6 +293,7 @@ class _OpenAIChat(_Codec):
     def read_request(self, body):
         messages = body.get("messages") or []
         names: Dict[str, str] = {}
+        inputs: Dict[str, Any] = {}
         system, first_user = "", ""
         for message in messages:
             role = message.get("role")
@@ -301,6 +305,7 @@ class _OpenAIChat(_Codec):
                 fn = call.get("function") or {}
                 if call.get("id"):
                     names[call["id"]] = fn.get("name") or "function"
+                    inputs[call["id"]] = fn.get("arguments")
         turn = Turn(model=body.get("model"), stream=bool(body.get("stream")))
         turn.conversation_key = _fingerprint(system, first_user)
         prompts: List[str] = []
@@ -314,7 +319,13 @@ class _OpenAIChat(_Codec):
             elif role == "tool":
                 call_id = message.get("tool_call_id")
                 turn.tool_results.append(
-                    ToolResult(call_id, names.get(call_id or "", "function"), _text_of(message.get("content")), ("messages", index))
+                    ToolResult(
+                        call_id,
+                        names.get(call_id or "", "function"),
+                        _text_of(message.get("content")),
+                        ("messages", index),
+                        inputs.get(call_id or ""),
+                    )
                 )
             elif role == "function":
                 turn.tool_results.append(
@@ -436,10 +447,12 @@ class _OpenAIResponses(_Codec):
             return turn
         items = items or []
         names: Dict[str, str] = {}
+        inputs: Dict[str, Any] = {}
         first_user = ""
         for item in items:
             if item.get("type") == "function_call" and item.get("call_id"):
                 names[item["call_id"]] = item.get("name") or "function"
+                inputs[item["call_id"]] = item.get("arguments")
             if item.get("role") == "user" and not first_user:
                 first_user = _text_of(item.get("content"))
         turn.conversation_key = _fingerprint(
@@ -457,7 +470,15 @@ class _OpenAIResponses(_Codec):
                 prompts.append(_text_of(item.get("content")))
             elif kind == "function_call_output":
                 call_id = item.get("call_id")
-                turn.tool_results.append(ToolResult(call_id, names.get(call_id or "", "function"), _text_of(item.get("output")), ("input", index)))
+                turn.tool_results.append(
+                    ToolResult(
+                        call_id,
+                        names.get(call_id or "", "function"),
+                        _text_of(item.get("output")),
+                        ("input", index),
+                        inputs.get(call_id or ""),
+                    )
+                )
             elif kind == "mcp_call_output" or kind.endswith("_call_output"):
                 turn.tool_results.append(ToolResult(item.get("call_id"), kind[: -len("_output")], _text_of(item.get("output")), ("input", index)))
         turn.prompt = "\n\n".join(reversed([p for p in prompts if p]))
@@ -604,6 +625,7 @@ class _AnthropicMessages(_Codec):
     def read_request(self, body):
         messages = body.get("messages") or []
         names: Dict[str, str] = {}
+        inputs: Dict[str, Any] = {}
         first_user = ""
         for message in messages:
             content = message.get("content")
@@ -613,6 +635,7 @@ class _AnthropicMessages(_Codec):
                 for block in content:
                     if block.get("type") == "tool_use" and block.get("id"):
                         names[block["id"]] = block.get("name") or "tool"
+                        inputs[block["id"]] = block.get("input")
         turn = Turn(model=body.get("model"), stream=bool(body.get("stream")))
         turn.conversation_key = _fingerprint(_text_of(body.get("system")), first_user)
         prompts: List[str] = []
@@ -631,7 +654,13 @@ class _AnthropicMessages(_Codec):
                 elif block.get("type") == "tool_result":
                     call_id = block.get("tool_use_id")
                     turn.tool_results.append(
-                        ToolResult(call_id, names.get(call_id or "", "tool"), _text_of(block.get("content")), ("messages", index, position))
+                        ToolResult(
+                            call_id,
+                            names.get(call_id or "", "tool"),
+                            _text_of(block.get("content")),
+                            ("messages", index, position),
+                            inputs.get(call_id or ""),
+                        )
                     )
             prompts.append("\n".join(t for t in texts if t))
         turn.prompt = "\n\n".join(reversed([p for p in prompts if p]))
@@ -746,11 +775,13 @@ class _BedrockConverse(_Codec):
     def read_request(self, body):
         messages = body.get("messages") or []
         names: Dict[str, str] = {}
+        inputs: Dict[str, Any] = {}
         first_user = ""
         for message in messages:
             for block in message.get("content") or []:
                 if "toolUse" in block and block["toolUse"].get("toolUseId"):
                     names[block["toolUse"]["toolUseId"]] = block["toolUse"].get("name") or "tool"
+                    inputs[block["toolUse"]["toolUseId"]] = block["toolUse"].get("input")
                 if message.get("role") == "user" and not first_user and "text" in block:
                     first_user = block["text"]
         turn = Turn(model=body.get("modelId"))
@@ -768,7 +799,13 @@ class _BedrockConverse(_Codec):
                     result = block["toolResult"]
                     call_id = result.get("toolUseId")
                     turn.tool_results.append(
-                        ToolResult(call_id, names.get(call_id or "", "tool"), _text_of(result.get("content")), ("messages", index, position))
+                        ToolResult(
+                            call_id,
+                            names.get(call_id or "", "tool"),
+                            _text_of(result.get("content")),
+                            ("messages", index, position),
+                            inputs.get(call_id or ""),
+                        )
                     )
             prompts.append("\n".join(t for t in texts if t))
         turn.prompt = "\n\n".join(reversed([p for p in prompts if p]))
@@ -1206,6 +1243,7 @@ class ModelGuard:
                         result.text,
                         server=self.tool_name(result.name)[0],
                         call_id=result.call_id,
+                        input=result.arguments,
                         stamp=result_stamp,
                         wait=True,
                         before_delivery=True,
