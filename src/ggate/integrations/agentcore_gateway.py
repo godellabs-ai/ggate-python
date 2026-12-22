@@ -331,7 +331,7 @@ def _mcp(mcp: Dict[str, Any], context) -> Dict[str, Any]:
     full_name = params.get("name") or "tool"
     server, tool = _split_tool(full_name)
     meta = _metadata(request, context)
-    call = {"tool": tool, "server": server, "meta": meta}
+    call = {"tool": tool, "server": server, "meta": meta, "arguments": params.get("arguments")}
     _recent.put((meta.get("session_id"), json.dumps(body.get("id"))), call)
     client = _client(_agent_name(request))
     guard = _guard(client)
@@ -394,13 +394,19 @@ def _mcp_response(request: Dict[str, Any], response: Dict[str, Any], context) ->
     remembered = _recent.get((meta.get("session_id") or _header(response.get("headers"), "mcp-session-id"), json.dumps(body.get("id"))))
     if request_body.get("method") not in (None, "tools/call") and not remembered:
         return passthrough
+    arguments = None
     if request_body.get("method") == "tools/call":
-        server, tool = _split_tool((request_body.get("params") or {}).get("name") or "tool")
+        params = request_body.get("params") or {}
+        server, tool = _split_tool(params.get("name") or "tool")
+        arguments = params.get("arguments")
     elif remembered:
         server, tool = remembered["server"], remembered["tool"]
         meta = {**remembered["meta"], **meta}
     else:
         server, tool = None, "tool"
+    # A response event may name the call without its arguments: the call seen on its way in has them.
+    if arguments is None and remembered and (remembered["server"], remembered["tool"]) == (server, tool):
+        arguments = remembered.get("arguments")
     # The model's id for this call, when the call matched one in its answer (JSON-RPC ids repeat
     # across connections, so only a remembered call to this same tool counts).
     call_id = remembered.get("call_id") if remembered and (remembered["server"], remembered["tool"]) == (server, tool) else None
@@ -416,7 +422,7 @@ def _mcp_response(request: Dict[str, Any], response: Dict[str, Any], context) ->
     reason, decision = guard._check(
         f"tool_result:{tool}",
         lambda: client.scan_tool_result(
-            tool, text, kind="mcp", server=server, call_id=call_id, wait=True, before_delivery=True, enforce=False, **meta
+            tool, text, kind="mcp", server=server, call_id=call_id, input=arguments, wait=True, before_delivery=True, enforce=False, **meta
         ),
         llm.Verdict(),
     )

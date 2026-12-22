@@ -88,6 +88,9 @@ class FrameworkAdapterTests(unittest.TestCase):
         listener.handle_event({"task": "do it"}, phase="start")
         listener.handle_tool_event({"tool_name": "search", "input": "query"}, started=True)
         self.assertEqual(len(self.transport.requests), 2)
+        finished = type("ToolUsageFinishedEvent", (), {"tool_name": "get_issue", "tool_args": {"issue_key": "OPS-12"}, "output": "ok"})()
+        listener.handle_tool_event(finished, started=False)
+        self.assertEqual(self.transport.requests[-1]["event"]["payload"]["input"], {"issue_key": "OPS-12"})
 
     def test_framework_payload_text_does_not_include_wrapper_keys_or_metadata(self):
         self.assertEqual(textify({"llm": "User: hello world\nAssistant:"}), "User: hello world\nAssistant:")

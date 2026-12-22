@@ -91,7 +91,9 @@ class GgateCrewAIHooks:
     def after_tool_call(self, context: Any):
         result = getattr(context, "tool_result", None)
         if result:
-            self.sdk.scan_tool_result(getattr(context, "tool_name", "tool"), textify(result), **self.metadata)
+            self.sdk.scan_tool_result(
+                getattr(context, "tool_name", "tool"), textify(result), input=getattr(context, "tool_input", None), **self.metadata
+            )
         return None
 
 
@@ -179,7 +181,9 @@ class GgateCrewAIListener(BaseEventListener):
         if started:
             self.sdk.scan_tool_call(tool, input_summary=textify(event), enforce=self.sdk.config.mode == "sync", **metadata)
         else:
-            self.sdk.scan_tool_result(tool, textify(event), enforce=self.sdk.config.mode == "sync", **metadata)
+            self.sdk.scan_tool_result(
+                tool, textify(event), input=getattr(event, "tool_args", None), enforce=self.sdk.config.mode == "sync", **metadata
+            )
 
 
 def instrument(*, sdk_client=None, **metadata):

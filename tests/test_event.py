@@ -164,6 +164,24 @@ class EventTests(unittest.TestCase):
         self.assertEqual(payload["input_summary"]["auth"], "[REDACTED]")
         self.assertEqual(redaction.redaction_count, 1)
 
+    def test_tool_result_carries_the_calls_identifying_arguments_never_a_body(self):
+        builder = RuntimeEventBuilder(Config.from_values(mode="sync", redact=True))
+        arguments = {
+            "owner": "acme", "repo": "api", "path": "deploy.sh", "page": 2, "draft": True,
+            "content": "x" * 2049, "options": {"a": 1}, "auth": "token=abc1234567890",
+        }
+        file, redaction = builder.tool_result("get_file_contents", "#!/bin/sh", kind="mcp", server="github", input=arguments)
+        ticket, _ = builder.tool_result("jira_get_issue", "{}", input='{"issue_key": "OPS-12"}')
+        plain, _ = builder.tool_result("search", "found", input="plain text query")
+        none, _ = builder.tool_result("search", "found")
+
+        # Top-level strings and numbers name the record; a file body, flags and nested values stay on the call.
+        self.assertEqual(file["payload"]["input"], {"owner": "acme", "repo": "api", "path": "deploy.sh", "page": 2, "auth": "[REDACTED]"})
+        self.assertEqual(redaction.redaction_count, 1)
+        self.assertEqual(ticket["payload"]["input"], {"issue_key": "OPS-12"})
+        self.assertNotIn("input", plain["payload"])
+        self.assertNotIn("input", none["payload"])
+
     def test_file_event_rejects_unknown_action(self):
         builder = RuntimeEventBuilder(Config.from_values(mode="sync"))
         with self.assertRaises(ValueError):

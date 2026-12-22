@@ -93,14 +93,19 @@ class GgateCallbackHandler(BaseCallbackHandler):
     def on_tool_start(self, serialized, input_str, **kwargs):
         tool = _name(serialized) or kwargs.get("name") or "tool"
         meta = self._meta(kwargs)
-        self._runs[str(kwargs.get("run_id") or "")]["tool"] = tool
+        run = self._runs[str(kwargs.get("run_id") or "")]
+        run["tool"] = tool
+        # The parsed arguments when LangChain passes them, else the raw input: sent with the result.
+        run["input"] = kwargs.get("inputs") or input_str
         self.sdk.scan_tool_call(tool, input_summary=input_str, enforce=self._enforce, framework=self.framework, **meta)
 
     def on_tool_end(self, output, **kwargs):
         meta = self._meta(kwargs)
         run = self._forget(kwargs)
         tool = kwargs.get("name") or run.get("tool") or "tool"
-        self.sdk.scan_tool_result(tool, textify(output) or str(output), enforce=self._enforce, framework=self.framework, **meta)
+        self.sdk.scan_tool_result(
+            tool, textify(output) or str(output), input=run.get("input"), enforce=self._enforce, framework=self.framework, **meta
+        )
 
     def on_retriever_start(self, serialized, query, **kwargs):
         self._track(kwargs)

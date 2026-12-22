@@ -24,6 +24,8 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import json
+import math
 import mimetypes
 import os
 import platform
@@ -54,6 +56,9 @@ _PLATFORM_ARCH = {"amd64": "x86_64", "arm64": "aarch64"}.get(
 
 _FILE_ACTIONS = {"read", "write", "edit", "delete"}
 _TOOL_RESULT_KINDS = {"shell", "file_read", "web", "mcp", "other"}
+# The arguments a tool result carries: enough to name the record its call read, never a file body.
+_MAX_ARGUMENT_CHARS = 2048
+_MAX_ARGUMENTS = 32
 _TOKEN_USAGE_KEYS = ("input_tokens", "output_tokens", "cache_read_tokens", "cache_creation_tokens")
 
 _context: ContextVar[Dict[str, Any]] = ContextVar("ggate_context", default={})
@@ -218,6 +223,35 @@ def _normalize_user(value: Any) -> Optional[str]:
     return value.strip() or None
 
 
+def call_arguments(value: Any) -> Optional[Dict[str, Any]]:
+    """The top-level string and number arguments of a tool call (a mapping, or its JSON text), sent
+    with its result so the Console can name the record the call read (``owner``/``repo``/
+    ``issue_number``, ``issueIdOrKey``) when the output does not. Long strings (file contents,
+    message bodies) and nested values stay on the call's own event."""
+    if isinstance(value, bytes):
+        value = value.decode("utf-8", "replace")
+    if isinstance(value, str):
+        if not value.lstrip().startswith("{"):
+            return None
+        try:
+            value = json.loads(value)
+        except ValueError:
+            return None
+    if not isinstance(value, Mapping):
+        return None
+    arguments: Dict[str, Any] = {}
+    for key, item in value.items():
+        if len(arguments) >= _MAX_ARGUMENTS:
+            break
+        if isinstance(item, str):
+            keep = len(item) <= _MAX_ARGUMENT_CHARS
+        else:
+            keep = isinstance(item, (int, float)) and not isinstance(item, bool) and math.isfinite(item)
+        if keep:
+            arguments[str(key)] = item
+    return arguments or None
+
+
 def _redact_value(value: Any, depth: int = 0) -> Tuple[Any, int]:
     """Redact every string leaf of a JSON-ish value (tool inputs routinely carry secrets)."""
     if isinstance(value, str):
@@ -363,14 +397,19 @@ class RuntimeEventBuilder:
         exit_code: Optional[int] = None,
         ok: bool = True,
         duration_ms: Optional[int] = None,
+        input: Any = None,
         **metadata,
     ):
+        """``input`` is the call's arguments (a mapping, or its JSON text): only the top-level string
+        and number arguments are sent (:func:`call_arguments`), so the Console can name the record
+        the call read when the output does not. They are not stored with the result."""
         payload = {
             "surface": "tool_result",
             "kind": kind if kind in _TOOL_RESULT_KINDS else "other",
             "tool": tool,
             "server": server,
             "service": service,
+            "input": call_arguments(input),
             "output": output,
             "output_len": output_len,
             "truncated": truncated,
@@ -507,9 +546,10 @@ class RuntimeEventBuilder:
             if isinstance(value, str):
                 clean[key], changed = redact_text(value)
                 count += changed
-        if clean.get("input_summary") is not None:
-            clean["input_summary"], changed = _redact_value(clean["input_summary"])
-            count += changed
+        for key in ("input_summary", "input"):
+            if clean.get(key) is not None:
+                clean[key], changed = _redact_value(clean[key])
+                count += changed
         attachments = []
         for attachment in clean.get("attachments") or []:
             item = dict(attachment)

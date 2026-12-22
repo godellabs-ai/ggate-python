@@ -128,9 +128,19 @@ def _scan_turn(sdk, request, meta) -> None:
     enforce = sdk.config.mode == "sync"
     if isinstance(request, (list, tuple)) and request and message_role(request[-1]) in {"tool", "function"}:
         last = request[-1]
-        tool = str(_get(last, "name") or _get(last, "tool_call_id") or "tool")
+        call_id = _get(last, "tool_call_id")
+        # The assistant turn that made this call holds its name and arguments.
+        function = _get(_tool_call_of(request, call_id), "function")
+        tool = str(_get(last, "name") or _get(function, "name") or call_id or "tool")
         scan_meta = {k: v for k, v in meta.items() if k != "model"}
-        sdk.scan_tool_result(tool, _input_to_text(_get(last, "content")), enforce=enforce, **scan_meta)
+        sdk.scan_tool_result(
+            tool,
+            _input_to_text(_get(last, "content")),
+            input=_get(function, "arguments"),
+            call_id=str(call_id) if call_id else None,
+            enforce=enforce,
+            **scan_meta,
+        )
         return
     latest = latest_user_message(request)
     if latest is None:
@@ -465,6 +475,17 @@ def _response_to_text(result: Any) -> str:
 
 def _has_roles(messages) -> bool:
     return any(message_role(message) for message in messages)
+
+
+def _tool_call_of(messages, call_id):
+    """The Chat Completions tool call a ``tool`` message answers, from an earlier assistant message."""
+    if not call_id:
+        return None
+    for message in reversed(list(messages)):
+        for call in _get(message, "tool_calls") or []:
+            if _get(call, "id") == call_id:
+                return call
+    return None
 
 
 def _get(value: Any, name: str):

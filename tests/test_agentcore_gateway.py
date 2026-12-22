@@ -85,6 +85,8 @@ class InterceptorTests(unittest.TestCase):
         out = gw.handler(response, self.context)
         self.assertEqual(self.transport.scans[-1]["payload"]["surface"], "tool_result")
         self.assertEqual(self.transport.scans[-1]["payload"]["tool"], "refund")
+        # The response names no call; the remembered call gives the result its arguments.
+        self.assertEqual(self.transport.scans[-1]["payload"]["input"], {"order": "SO-1"})
         self.assertTrue(out["mcp"]["transformedGatewayResponse"]["body"]["result"]["isError"])
 
     def test_an_empty_tools_list_passes_without_a_scan(self):
@@ -297,6 +299,8 @@ class BothPathsTests(unittest.TestCase):
 
         steps = [(e["payload"]["surface"], e["session"].get("call_id")) for e in self.transport.scans]
         self.assertEqual(steps, [("prompt", None), ("mcp_tool", "call_1"), ("tool_result", "call_1")])
+        # The response event names the call without its arguments; the call on its way in had them.
+        self.assertEqual(self.transport.scans[-1]["payload"]["input"], {"order_id": "SO-1"})
         seqs = [e["session"]["seq"] for e in self.transport.scans]
         self.assertEqual(seqs, sorted(seqs))
 

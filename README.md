@@ -117,6 +117,13 @@ ggate.scan_response(
 )
 ```
 
+When you scan a tool result yourself, pass the call's arguments as `input=`:
+`ggate.scan_tool_result("jira_get_issue", output, kind="mcp", server="jira", input={"issue_key": "OPS-12"})`.
+The Console uses them to name the record the result came from (a GitHub issue, a Jira ticket) in the
+Data Authority Graph and the event drawer. Only the top-level string and number arguments are sent.
+The LangChain, CrewAI and OpenAI Chat Completions adapters, ModelGuard and the AgentCore Gateway
+interceptor pass them for you.
+
 ### Naming your agent
 
 `agent_name` and `team` are required, and `init()` raises without them (or without
