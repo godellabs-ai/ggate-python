@@ -171,3 +171,53 @@ class LangChainSessionTests(unittest.TestCase):
                     for r in transport.requests if r.get("op") == "scan_text"}
         self.assertEqual(sessions, {"prompt": "chat-7", "response": "chat-7"})
         self.assertEqual(dict(handler._runs), {})
+
+
+class LangChainModelTests(unittest.TestCase):
+    """The model a call goes to is on its prompt and its answer."""
+
+    def _models(self, drive, **metadata):
+        transport = FakeTransport()
+        client = Client(Config.from_values(agent_name="A", team="T", mode="sync"), transport=transport)
+        drive(ggate.instrument("langchain", sdk_client=client, **metadata))
+        client.flush(5)
+        return [(r["event"]["payload"]["surface"], r["event"]["source"].get("model"))
+                for r in transport.requests if r.get("op") == "scan_text"]
+
+    def test_a_chat_models_own_name_reaches_the_prompt_and_the_answer_but_not_its_tools(self):
+        from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
+        from langchain_core.messages import AIMessage
+        from langchain_core.tools import tool
+
+        class Named(GenericFakeChatModel):
+            def _get_ls_params(self, stop=None, **kwargs):
+                return {**super()._get_ls_params(stop=stop, **kwargs), "ls_model_name": "example-model-1"}
+
+        @tool
+        def lookup(query: str) -> str:
+            """Look something up."""
+            return "found"
+
+        def drive(handler):
+            Named(messages=iter([AIMessage("hi there")])).invoke("hello", config={"callbacks": [handler]})
+            lookup.invoke({"query": "x"}, config={"callbacks": [handler]})
+
+        self.assertEqual(self._models(drive), [
+            ("prompt", "example-model-1"), ("response", "example-model-1"), ("mcp_tool", None), ("tool_result", None)])
+
+    def test_the_name_is_read_from_a_models_parameters_or_its_answer(self):
+        from langchain_core.outputs import Generation, LLMResult
+
+        answer = lambda **output: LLMResult(generations=[[Generation(text="hi there")]], llm_output=output or None)
+        for key in ("model", "model_name", "model_id"):
+            def by_parameter(handler):
+                handler.on_llm_start({}, ["hello"], run_id="r", invocation_params={key: "example-model-2"})
+                handler.on_llm_end(answer(model_name="example-model-2-dated"), run_id="r")
+            self.assertEqual(self._models(by_parameter), [("prompt", "example-model-2"), ("response", "example-model-2")], key)
+
+        def by_answer(handler):
+            handler.on_llm_start({}, ["hello"], run_id="r")
+            handler.on_llm_end(answer(model_name="example-model-3"), run_id="r")
+        self.assertEqual(self._models(by_answer), [("prompt", None), ("response", "example-model-3")])
+        # What the app set on the handler stands where the call names none.
+        self.assertEqual(self._models(by_answer, model="declared")[0], ("prompt", "declared"))

@@ -60,7 +60,9 @@ class GgateCallbackHandler(BaseCallbackHandler):
     def on_llm_start(self, serialized, prompts, **kwargs):
         raw = "\n".join(str(p) for p in prompts or [])
         meta = self._meta(kwargs)
-        self._runs[str(kwargs.get("run_id") or "")]["prompt"] = raw
+        run = self._runs[str(kwargs.get("run_id") or "")]
+        run["prompt"] = raw
+        meta.update(_remember_model(run, kwargs))
         attachments = extract_attachments_from_value(kwargs.get("invocation_params"))
         self.sdk.scan_prompt(
             template_user_text(raw), attachments=attachments, enforce=self._enforce, framework=self.framework, **meta
@@ -68,6 +70,7 @@ class GgateCallbackHandler(BaseCallbackHandler):
 
     def on_chat_model_start(self, serialized, messages, **kwargs):
         meta = self._meta(kwargs)
+        meta.update(_remember_model(self._runs[str(kwargs.get("run_id") or "")], kwargs))
         for batch in messages or []:
             latest = latest_user_message(batch)
             if latest is None:
@@ -83,6 +86,9 @@ class GgateCallbackHandler(BaseCallbackHandler):
     def on_llm_end(self, response, **kwargs):
         meta = self._meta(kwargs)
         run = self._forget(kwargs)
+        model = run.get("model") or _model_name(getattr(response, "llm_output", None))
+        if model:
+            meta["model"] = model
         text = strip_prompt_echo(_llm_result_to_text(response), run.get("prompt"))
         if text:
             self.sdk.scan_response(text, enforce=self._enforce, framework=self.framework, **meta)
@@ -201,6 +207,30 @@ def _llm_result_to_text(response: Any) -> str:
                     parts.append(str(text))
         return "\n".join(parts)
     return str(response) if response is not None else ""
+
+
+def _model_name(params: Any) -> str | None:
+    """The model in a call's parameters, under whichever name its provider's integration uses."""
+    if not isinstance(params, dict):
+        return None
+    for key in ("model", "model_name", "model_id", "modelId"):
+        if isinstance(params.get(key), str) and params[key]:
+            return params[key]
+    return None
+
+
+def _remember_model(run: dict, kwargs) -> dict:
+    """The model a call goes to, as event metadata. The end callback is not told, so the run keeps it.
+
+    `ls_model_name` is the name every LangChain chat model reports about itself. A tool call or its
+    result is not the model's, so those events go without one, as in the OpenAI adapter.
+    """
+    named = (kwargs.get("metadata") or {}).get("ls_model_name")
+    model = named if isinstance(named, str) and named else _model_name(kwargs.get("invocation_params"))
+    if not model:
+        return {}
+    run["model"] = model
+    return {"model": model}
 
 
 def _name(serialized):
