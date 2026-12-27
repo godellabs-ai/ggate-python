@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from typing import Awaitable, Callable
+import inspect
+from contextlib import aclosing, closing
+from typing import Any, Awaitable, Callable
 
 from ._common import called_model, textify
 from ..core.client import get_client
@@ -63,11 +65,50 @@ class SemanticKernelMonitor:
         value = getattr(result, "value", result)
         if value is None:
             return
-        if is_prompt:
-            called = called_model(_selected_model, context) or called_model(_answering_model, value)
-            await self.sdk.scan_response_async(textify(value), enforce=self.sdk.config.mode == "sync", framework=self.framework, **{**self.metadata, **called})
+
+        async def scan(text, completion):
+            if is_prompt:
+                called = called_model(_selected_model, context) or called_model(_answering_model, completion)
+                await self.sdk.scan_response_async(text, enforce=self.sdk.config.mode == "sync", framework=self.framework, **{**self.metadata, **called})
+            else:
+                await self.sdk.scan_tool_result_async(name, text, enforce=self.sdk.config.mode == "sync", framework=self.framework, **self.metadata)
+
+        if inspect.isasyncgen(value) or inspect.isgenerator(value):  # invoke_stream, invoke_prompt_stream
+            result.value = _scan_at_end(value, scan)
         else:
-            await self.sdk.scan_tool_result_async(name, textify(value), enforce=self.sdk.config.mode == "sync", framework=self.framework, **self.metadata)
+            await scan(textify(value), value)
+
+
+async def _scan_at_end(stream, scan):
+    """Passes a streamed result through unchanged and scans its whole text when it ends.
+
+    The chunks have already reached the app by then, so a block stops what follows but cannot recall
+    them. A stream the app leaves early is closed with it, and not scanned.
+    """
+    chunks = []
+    async with aclosing(stream if inspect.isasyncgen(stream) else _as_async(stream)) as items:
+        async for chunk in items:
+            chunks.append(chunk)
+            yield chunk
+    text = _streamed_text(chunks)
+    if text:
+        await scan(text, chunks[0])
+
+
+async def _as_async(generator):
+    with closing(generator):
+        for item in generator:
+            yield item
+
+
+def _streamed_text(chunks) -> str:
+    """The text of a stream. A model's chunk is a list with a piece of each answer it was asked for."""
+    answers: dict[Any, str] = {}
+    for chunk in chunks:
+        for piece in chunk if isinstance(chunk, list) else [chunk]:
+            index = getattr(piece, "choice_index", 0)
+            answers[index] = answers.get(index, "") + textify(piece)
+    return "\n".join(text for text in answers.values() if text)
 
 
 def _selected_model(context):
