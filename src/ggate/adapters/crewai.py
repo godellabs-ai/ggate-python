@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from ._common import extract_attachments_from_value, latest_user_message, scoped_metadata, textify
+from ._common import called_model, extract_attachments_from_value, latest_user_message, scoped_metadata, textify
 from ..core.client import get_client
 from ..exceptions import GgateBlockedError
 
@@ -47,6 +47,16 @@ def _task_files(context: Any) -> list:
     return extract_attachments_from_value(list(files.values()))
 
 
+def _llm_model(llm: Any) -> Any:
+    """An agent's `llm`: CrewAI's LLM object, or the bare model name it also accepts."""
+    return llm if isinstance(llm, str) else getattr(llm, "model", None)
+
+
+def _event_model(event: Any) -> Any:
+    agent = getattr(event, "agent", None) or getattr(getattr(event, "task", None), "agent", None)
+    return _llm_model(getattr(agent, "llm", None))
+
+
 class GgateCrewAIHooks:
     """Execution hooks that scan every model and tool call."""
 
@@ -64,9 +74,10 @@ class GgateCrewAIHooks:
         messages = getattr(context, "messages", None)
         latest = latest_user_message(list(messages or []))
         attachments = extract_attachments_from_value(latest) + _task_files(context)
+        meta = {**scoped_metadata(self.metadata), **called_model(_llm_model, getattr(context, "llm", None))}
         try:
             if latest is not None or attachments:  # otherwise a later step of the same turn
-                self.sdk.scan_prompt(_messages_text(messages), attachments=attachments, enforce=self.sdk.config.mode == "sync", **scoped_metadata(self.metadata))
+                self.sdk.scan_prompt(_messages_text(messages), attachments=attachments, enforce=self.sdk.config.mode == "sync", **meta)
         except GgateBlockedError as error:
             self._abort(error)
         return None
@@ -74,8 +85,9 @@ class GgateCrewAIHooks:
     def after_llm_call(self, context: Any):
         response = getattr(context, "response", None)
         if response:
+            meta = {**scoped_metadata(self.metadata), **called_model(_llm_model, getattr(context, "llm", None))}
             try:
-                self.sdk.scan_response(textify(response), enforce=self.sdk.config.mode == "sync", **scoped_metadata(self.metadata))
+                self.sdk.scan_response(textify(response), enforce=self.sdk.config.mode == "sync", **meta)
             except GgateBlockedError as error:
                 self._abort(error)
         return None
@@ -168,7 +180,7 @@ class GgateCrewAIListener(BaseEventListener):
         text = textify(event)
         if not text:
             return
-        metadata = {"framework": self.framework, **self.metadata}
+        metadata = {"framework": self.framework, **self.metadata, **called_model(_event_model, event)}
         if phase == "start":
             attachments = extract_attachments_from_value(event)
             self.sdk.scan_prompt(text, attachments=attachments, enforce=self.sdk.config.mode == "sync", **metadata)

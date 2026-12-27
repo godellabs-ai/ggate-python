@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Awaitable, Callable
 
-from ._common import textify
+from ._common import called_model, textify
 from ..core.client import get_client
 
 
@@ -46,7 +46,7 @@ class SemanticKernelMonitor:
         if prompt or attachments:
             from ._common import strip_inline_media
             await self.sdk.scan_prompt_async(strip_inline_media(textify(prompt)), attachments=attachments, enforce=self.sdk.config.mode == "sync",
-                                             framework=self.framework, **self.metadata)
+                                             framework=self.framework, **{**self.metadata, **called_model(_selected_model, context)})
 
     async def function_invocation_filter(self, context, next: Callable[[object], Awaitable[None]]) -> None:
         function = getattr(context, "function", None)
@@ -64,6 +64,23 @@ class SemanticKernelMonitor:
         if value is None:
             return
         if is_prompt:
-            await self.sdk.scan_response_async(textify(value), enforce=self.sdk.config.mode == "sync", framework=self.framework, **self.metadata)
+            called = called_model(_selected_model, context) or called_model(_answering_model, value)
+            await self.sdk.scan_response_async(textify(value), enforce=self.sdk.config.mode == "sync", framework=self.framework, **{**self.metadata, **called})
         else:
             await self.sdk.scan_tool_result_async(name, textify(value), enforce=self.sdk.config.mode == "sync", framework=self.framework, **self.metadata)
+
+
+def _selected_model(context):
+    """The model of the service the kernel picks for this prompt function, which the filters are not told."""
+    from semantic_kernel.services.ai_service_selector import AIServiceSelector
+
+    kernel = context.kernel
+    if type(kernel.ai_service_selector) is not AIServiceSelector:
+        return None  # an app's own selector may count or rotate, so it is not asked a second time
+    service, settings = kernel.select_ai_service(function=context.function, arguments=context.arguments)
+    return getattr(settings, "ai_model_id", None) or service.ai_model_id
+
+
+def _answering_model(value):
+    """The model a completion says it came from."""
+    return getattr(value[0] if isinstance(value, (list, tuple)) else value, "ai_model_id", None)
