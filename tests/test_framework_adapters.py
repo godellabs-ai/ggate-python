@@ -1,11 +1,15 @@
 import asyncio
+import sys
 import time
 import unittest
+from functools import partial
+from types import ModuleType, SimpleNamespace as Obj
+from unittest.mock import patch
 
 import ggate
 from ggate.adapters._common import textify
 from ggate.adapters.autogen import wrap_agent as wrap_autogen_agent
-from ggate.adapters.crewai import GgateCrewAIListener
+from ggate.adapters.crewai import GgateCrewAIHooks, GgateCrewAIListener
 from ggate.adapters.dspy import wrap_module as wrap_dspy_module
 from ggate.adapters.haystack import wrap_target as wrap_haystack_target
 from ggate.adapters.llamaindex import GgateLlamaIndexCallbackHandler
@@ -221,3 +225,234 @@ class LangChainModelTests(unittest.TestCase):
         self.assertEqual(self._models(by_answer), [("prompt", None), ("response", "example-model-3")])
         # What the app set on the handler stands where the call names none.
         self.assertEqual(self._models(by_answer, model="declared")[0], ("prompt", "declared"))
+
+
+class Raising:
+    """A framework object whose every attribute fails, as after a release that changed it."""
+
+    def __getattribute__(self, name):
+        raise RuntimeError(f"{name} is gone")
+
+
+class CalledModelTests(unittest.TestCase):
+    """The model a call goes to is on its prompt and its answer, for each framework that names one.
+
+    The objects have the shape of the frameworks' own, which are not installed here.
+    """
+
+    def _models(self, framework, drive, **options):
+        """The models recorded while `drive` uses what `ggate.instrument`, or an adapter's own class, returns."""
+        create = framework if callable(framework) else partial(ggate.instrument, framework)
+        transport = FakeTransport()
+        client = Client(Config.from_values(agent_name="A", team="T", mode="sync"), transport=transport)
+        drive(create(sdk_client=client, **options))
+        client.flush(5)
+        return [(r["event"]["payload"]["surface"], r["event"]["source"].get("model"))
+                for r in transport.requests if r.get("op") == "scan_text"]
+
+    def _run(self, framework, target, result="hi there", *args, method="run", key="agent", **options):
+        """The models recorded for one run of `target`, which answers with `result`."""
+        setattr(target, method, lambda *args, **kwargs: result)
+        return self._models(framework, lambda wrapped: getattr(wrapped, method)(*(args or ("hello",))), **{key: target}, **options)
+
+    def assertCalls(self, recorded, prompt, answer="same"):
+        self.assertEqual(recorded, [("prompt", prompt), ("response", prompt if answer == "same" else answer)])
+
+    # AutoGen and AG2
+
+    def test_autogen_agent(self):
+        client = lambda name: Obj(_create_args={"model": name})
+        for model_client in (client("m-1"), Obj(client=client("m-1")), Obj(_sk_client=Obj(ai_model_id="m-1"))):
+            self.assertCalls(self._run("autogen", Obj(_model_client=model_client)), "m-1")
+        self.assertCalls(self._run("autogen", Obj(model="m-1")), "m-1")
+        self.assertCalls(self._run("autogen", Obj(_model_client=Obj())), None)
+
+    def test_an_autogen_team_names_a_model_when_its_agents_share_one_and_else_the_answers_author(self):
+        agent = lambda name, model: Obj(name=name, _model_client=Obj(_create_args={"model": model}))
+        answer = Obj(messages=[Obj(source="user", content="hello"), Obj(source="b", content="hi there")])
+        user = Obj(name="u")  # calls no model
+        self.assertCalls(self._run("autogen", Obj(_participants=[user, agent("a", "m-1"), agent("b", "m-1")]), answer), "m-1")
+        mixed = [agent("a", "m-1"), agent("b", "m-2")]
+        self.assertCalls(self._run("autogen", Obj(_participants=mixed), answer), None, "m-2")
+        self.assertCalls(self._run("autogen", Obj(_participants=[agent("c", "m-3"), Obj(name="t", _participants=mixed)]), answer), None, "m-2")
+        # An orchestrator that is not one of the agents, and answers itself.
+        lead = Obj(_participants=mixed, _model_client=Obj(_create_args={"model": "m-lead"}), _group_chat_manager_name="b-lead")
+        self.assertCalls(self._run("autogen", lead, Obj(messages=[Obj(source="b-lead", content="hi")])), None, "m-lead")
+        self.assertCalls(self._run("autogen", lead, Obj(messages=[Obj(source="someone", content="hi")])), None)
+
+    def test_ag2(self):
+        config = lambda *models: Obj(config_list=[Obj(model=model) for model in models])
+        user, chat = Obj(llm_config=False), dict(method="initiate_chat")
+        for llm_config in (config("m-1"), {"config_list": [{"model": "m-1"}]}, {"model": "m-1"}):
+            self.assertCalls(self._run("autogen", user, "hi there", Obj(llm_config=llm_config), "hello", **chat), "m-1")
+        self.assertCalls(self._run("autogen", user, "hi there", Obj(llm_config=config("m-1", "m-2")), "hello", **chat), None)
+        group = Obj(llm_config=config("m-1"), groupchat=Obj(agents=[user, Obj(llm_config=config("m-1"))]))
+        self.assertCalls(self._run("autogen", user, "hi there", group, "hello", **chat), "m-1")
+        # AG2 1.x: a turn can bring its own config.
+        self.assertCalls(self._run("ag2", Obj(config=Obj(model="m-1")), method="ask"), "m-1")
+        turn = Obj(config=Obj(model="m-1"), ask=lambda *args, **kwargs: "hi there")
+        self.assertCalls(self._models("ag2", lambda agent: agent.ask("hello", config=Obj(model="m-2")), agent=turn), "m-2")
+        self.assertCalls(self._run("ag2", Obj(config=None), Obj(content="hi", response=Obj(model="m-3")), method="ask"), None, "m-3")
+
+    # CrewAI
+
+    def test_crewai_hooks_name_the_model_but_not_on_tools(self):
+        def calls(llm, **metadata):
+            def drive(hooks):
+                context = Obj(llm=llm, messages=[{"role": "user", "content": "hello"}], response="hi there")
+                hooks.before_llm_call(context)
+                hooks.after_llm_call(context)
+                tool = Obj(tool_name="lookup", tool_input={"q": "x"}, tool_result="found")
+                hooks.before_tool_call(tool)
+                hooks.after_tool_call(tool)
+            return self._models(GgateCrewAIHooks, drive, **metadata)
+
+        for llm in (Obj(model="m-1"), "m-1"):
+            self.assertEqual(calls(llm), [("prompt", "m-1"), ("response", "m-1"), ("mcp_tool", None), ("tool_result", None)])
+        self.assertEqual(calls(Raising())[:2], [("prompt", None), ("response", None)])
+        self.assertEqual(calls(None, model="declared")[:2], [("prompt", "declared"), ("response", "declared")])
+
+    def test_crewai_listener(self):
+        def drive(event):
+            def run(listener):
+                listener.handle_event(event, phase="start")
+                listener.handle_event(event, phase="end")
+            return run
+
+        agent = Obj(llm=Obj(model="m-1"))
+        for event in (Obj(content="hi", agent=agent), Obj(content="hi", agent=None, task=Obj(agent=agent))):
+            self.assertCalls(self._models("crewai", drive(event)), "m-1")
+        self.assertCalls(self._models("crewai", drive(Obj(content="hi"))), None)
+
+    # DSPy
+
+    def test_dspy_names_the_lm_of_the_call_the_predictor_or_the_settings(self):
+        dspy = ModuleType("dspy")
+        dspy.settings = Obj(lm=Obj(model="openai/m-default"))
+
+        def calls(*lms, **call):
+            class Program:
+                def predictors(self):
+                    return [Obj(lm=lm) for lm in lms]
+
+                def __call__(self, **kwargs):
+                    return {"answer": "hi there"}
+
+            with patch.dict(sys.modules, {"dspy": dspy}):
+                return self._models("dspy", lambda program: program(question="hello", **call), module=Program())
+
+        own = Obj(model="openai/m-own")
+        self.assertCalls(calls(None), "openai/m-default")
+        self.assertCalls(calls(own), "openai/m-own")
+        self.assertCalls(calls(None, lm=own), "openai/m-own")
+        self.assertCalls(calls(None, own), None)
+
+    # Haystack
+
+    def test_haystack_agent_and_pipeline(self):
+        generator = lambda model: Obj(model=model)
+        reply = lambda model: Obj(role="assistant", text="hi there", meta={"model": model})
+
+        def pipeline(**components):
+            sockets = {name: {"embedding"} if name == "embedder" else {"replies"} for name in components}
+            return Obj(walk=lambda: iter(components.items()), outputs=lambda **_: sockets)
+
+        calls = lambda target, result, key="pipeline": self._run("haystack", target, result, key=key)
+        self.assertCalls(calls(Obj(chat_generator=generator("m-1")), {"last_message": reply("m-1-dated")}, "agent"), "m-1")
+        one = {"llm": {"replies": [reply("m-1-dated")]}}
+        self.assertCalls(calls(pipeline(embedder=generator("m-embed"), llm=generator("m-1")), one), "m-1")
+        # Several generators: the answer names its own.
+        self.assertCalls(calls(pipeline(first=generator("m-1"), llm=generator("m-2")), {"llm": {"replies": [reply("m-2-dated")]}}), None, "m-2-dated")
+        fallback = pipeline(llm=Obj(chat_generators=[generator("m-1"), generator("m-2")]))
+        self.assertCalls(calls(fallback, {"llm": {"replies": [reply("m-2-dated")], "meta": {}}}), None, "m-2-dated")
+
+    # LlamaIndex
+
+    def test_llamaindex_keeps_the_model_of_the_start_event_for_the_end(self):
+        def calls(start, **metadata):
+            def drive(handler):
+                handler.on_event_start("llm", {"messages": [{"role": "user", "content": "hello"}], **start}, event_id="e")
+                handler.on_event_end("llm", {"response": "hi there"}, event_id="e")
+                self.assertFalse(handler._models)
+            return self._models("llamaindex", drive, **metadata)
+
+        self.assertCalls(calls({"serialized": {"model_name": "m-1"}}), "m-1")
+        self.assertCalls(calls({"serialized": {"model_name": "m-1"}, "additional_kwargs": {"model": "m-2"}}), "m-2")
+        self.assertCalls(calls({"serialized": {"model_name": "unknown"}}), None)
+        self.assertCalls(calls({"serialized": {"model_name": "unknown"}}, model="declared"), "declared")
+        self.assertCalls(calls({"serialized": "not a dict"}), None)
+
+    # Phidata and Agno
+
+    def test_phidata_and_agno(self):
+        for framework in ("phidata", "agno"):
+            self.assertCalls(self._run(framework, Obj(model=Obj(id="m-1"))), "m-1")
+        self.assertCalls(self._run("agno", Obj(model="openai:m-1")), "m-1")
+        self.assertCalls(self._run("agno", Obj(model=None), Obj(content="hi there", model="m-default")), None, "m-default")
+
+    # Semantic Kernel
+
+    def test_semantic_kernel_asks_its_own_selector_but_never_an_apps(self):
+        class AIServiceSelector:
+            pass
+
+        class AppSelector(AIServiceSelector):
+            pass
+
+        module = ModuleType("semantic_kernel.services.ai_service_selector")
+        module.AIServiceSelector = AIServiceSelector
+        modules = {"semantic_kernel": ModuleType("semantic_kernel"), "semantic_kernel.services": ModuleType("semantic_kernel.services"), module.__name__: module}
+        KernelFunctionFromPrompt = type("KernelFunctionFromPrompt", (), {"name": "ask"})
+        plugin = type("KernelFunctionFromMethod", (), {"name": "lookup"})()
+
+        def calls(selector=AIServiceSelector, setting=None, **metadata):
+            picks = []
+
+            def select(function, arguments):
+                picks.append(function)
+                return Obj(ai_model_id="m-1"), Obj(ai_model_id=setting)
+
+            kernel = Obj(ai_service_selector=selector(), select_ai_service=select)
+            context = lambda function, value: Obj(
+                kernel=kernel, function=function, arguments={}, rendered_prompt="hello", result=Obj(value=value))
+
+            async def done(_context):
+                pass
+
+            def drive(monitor):
+                async def run():
+                    ask = context(KernelFunctionFromPrompt(), [Obj(content="hi there", ai_model_id="m-answer")])
+                    await monitor.prompt_render_filter(ask, done)
+                    await monitor.function_invocation_filter(ask, done)
+                    await monitor.function_invocation_filter(context(plugin, "found"), done)
+                asyncio.run(run())
+
+            with patch.dict(sys.modules, modules):
+                recorded = self._models("semantic-kernel", drive, **metadata)
+            return recorded, picks
+
+        tools = [("mcp_tool", None), ("tool_result", None)]
+        self.assertEqual(calls()[0], [("prompt", "m-1"), ("response", "m-1")] + tools)
+        self.assertEqual(calls(setting="m-2")[0], [("prompt", "m-2"), ("response", "m-2")] + tools)
+        self.assertEqual(calls(AppSelector), ([("prompt", None), ("response", "m-answer")] + tools, []))
+        self.assertEqual(calls(AppSelector, model="declared")[0][0], ("prompt", "declared"))
+
+    # Every wrapper
+
+    def test_a_declared_model_stands_where_the_framework_names_none(self):
+        for framework, key in (("autogen", "agent"), ("ag2", "agent"), ("haystack", "agent"), ("phidata", "agent"), ("agno", "agent")):
+            with self.subTest(framework):
+                self.assertCalls(self._run(framework, Obj(), key=key, model="declared"), "declared")
+        self.assertCalls(self._models("dspy", lambda module: module(question="hello"), module=Module(), model="declared"), "declared")
+
+    def test_a_model_that_cannot_be_read_never_fails_the_call(self):
+        broken = {
+            "autogen": Obj(_model_client=Raising()), "ag2": Obj(config=Raising()), "haystack": Obj(chat_generator=Raising()),
+            "phidata": Obj(model=Raising()), "agno": Obj(model=Obj(id=["not", "a", "name"])),
+        }
+        for framework, target in broken.items():
+            with self.subTest(framework):
+                self.assertCalls(self._run(framework, target), None)
+        self.assertCalls(self._models("llamaindex", lambda handler: (
+            handler.on_event_start("llm", {"prompt": "hello", "additional_kwargs": Raising()}, event_id="e"),
+            handler.on_event_end("llm", {"response": "hi there"}, event_id="e"))), None)

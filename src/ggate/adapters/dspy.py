@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from ._common import scoped_metadata, sync_around, textify, wrap_method
+from ._common import called_model, scoped_metadata, sync_around, textify, wrap_method
 from ..core.client import get_client
 
 
@@ -29,18 +29,29 @@ def wrap_module(module, *, sdk_client=None, framework: str = "dspy", **metadata)
         from ._common import extract_attachments_from_value
         attachments = extract_attachments_from_value(kwargs) + extract_attachments_from_value(args)
         text = textify({key: value for key, value in kwargs.items() if isinstance(value, str)} or args)
-        sdk.scan_prompt(text, attachments=attachments, enforce=sdk.config.mode == "sync", framework=fw, **scoped_metadata(metadata))
+        called = called_model(_models, module, kwargs)
+        sdk.scan_prompt(text, attachments=attachments, enforce=sdk.config.mode == "sync", framework=fw, **{**scoped_metadata(metadata), **called})
+        return called
 
-    def after(result, fw):
+    def after(result, fw, called):
         text = _prediction_text(result)
         if text:
-            sdk.scan_response(text, enforce=sdk.config.mode == "sync", framework=fw, **scoped_metadata(metadata))
+            sdk.scan_response(text, enforce=sdk.config.mode == "sync", framework=fw, **{**scoped_metadata(metadata), **called})
 
     # `Module.__call__` runs `forward`, so scanning here covers both the module and the returned
     # wrapper without recording each prompt twice.
     for method in ("forward", "aforward"):
         wrap_method(module, method, sync_around(before, after, framework))
     return DSPyModuleWrapper(module, before=before, after=after, framework=framework)
+
+
+def _models(module, kwargs):
+    """The LM of each predictor in the module, chosen as DSPy does: the call's own, the predictor's, the configured one."""
+    if kwargs.get("lm") is not None:
+        return [kwargs["lm"].model]
+    from dspy import settings
+
+    return [getattr(predictor.lm or settings.lm, "model", None) for predictor in module.predictors()]
 
 
 def _prediction_text(result) -> str:

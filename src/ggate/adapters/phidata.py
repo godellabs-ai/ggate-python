@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from ._common import extract_attachments_from_value, scoped_metadata, sync_around, textify, wrap_method
+from ._common import called_model, extract_attachments_from_value, scoped_metadata, sync_around, textify, wrap_method
 from ..core.client import get_client
 from ..core.event import current_session_id
 
@@ -30,16 +30,28 @@ def wrap_agent(agent, *, sdk_client=None, framework: str = "phidata", **metadata
         prompt = kwargs.get("input") or kwargs.get("message") or kwargs.get("prompt") or (args[0] if args else None)
         attachments = extract_attachments_from_value(kwargs) + extract_attachments_from_value(args)
         sdk.scan_prompt(textify(prompt), attachments=attachments, enforce=sdk.config.mode == "sync", framework=fw,
-                        **_session_meta(kwargs, metadata, agent))
+                        **{**_session_meta(kwargs, metadata, agent), **called_model(_model, agent)})
 
-    def after(result, fw):
+    def after(result, fw, _called):
         text = textify(getattr(result, "content", result))
         if text:
-            sdk.scan_response(text, enforce=sdk.config.mode == "sync", framework=fw, **_session_meta({}, metadata, agent, result))
+            sdk.scan_response(text, enforce=sdk.config.mode == "sync", framework=fw,
+                              **{**_session_meta({}, metadata, agent, result), **called_model(_model, agent, result)})
 
     for method in ("run", "arun", "print_response", "aprint_response"):
         wrap_method(agent, method, sync_around(before, after, framework))
     return agent
+
+
+def _model(agent, result=None):
+    """The model the run names, else the agent's. An agent given none gets its default as it runs."""
+    answered = getattr(result, "model", None)
+    if answered:
+        return answered
+    model = getattr(agent, "model", None)
+    if isinstance(model, str):  # "provider:model", which Agno resolves on the first run
+        return model.split(":", 1)[-1].strip()
+    return getattr(model, "id", None)
 
 
 def _session_meta(kwargs, metadata, agent, result=None) -> dict:

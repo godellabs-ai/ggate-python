@@ -187,6 +187,22 @@ def scoped_metadata(metadata: dict) -> dict:
     return metadata
 
 
+def called_model(read, *args) -> dict:
+    """The model a call goes to, as event metadata: `{"model": name}`, or nothing.
+
+    `read` finds one name or several (a team's agents, a pipeline's generators), with None for a model
+    it cannot name. Several different ones are not one model, so none is claimed. What it reads differs
+    between framework releases, so an error there never reaches the app's call.
+    """
+    try:
+        found = read(*args)
+        names = {found} if found is None or isinstance(found, str) else set(found)
+    except Exception:
+        return {}
+    name = names.pop() if len(names) == 1 else None
+    return {"model": name} if isinstance(name, str) and name else {}
+
+
 def first_text(values: Iterable[Any]) -> str:
     return "\n".join(part for part in (textify(value) for value in values) if part)
 
@@ -243,6 +259,9 @@ def sync_around(before, after, framework: str):
     Frameworks implement one run method with another (`run` iterates `run_stream`, `print_response`
     calls `run`), so calls nested on the same object pass straight through: one user turn is one
     prompt and one response. The scan of an async method leaves the event loop free.
+
+    `after` gets what `before` returned: the arguments of the call, which can name its model, are gone
+    by then.
     """
 
     def factory(original):
@@ -261,7 +280,7 @@ def sync_around(before, after, framework: str):
                     async for item in original(*args, **kwargs):
                         yield item
                     return
-                await asyncio.to_thread(before, args, kwargs, framework)
+                called = await asyncio.to_thread(before, args, kwargs, framework)
                 seen = []
                 token = enter()
                 try:
@@ -273,7 +292,7 @@ def sync_around(before, after, framework: str):
                         _active_runs.reset(token)
                     except ValueError:  # closed from another context
                         pass
-                await asyncio.to_thread(after, seen, framework)
+                await asyncio.to_thread(after, seen, framework, called)
 
             return wrapped
 
@@ -282,13 +301,13 @@ def sync_around(before, after, framework: str):
             async def wrapped(*args, **kwargs):
                 if nested():
                     return await original(*args, **kwargs)
-                await asyncio.to_thread(before, args, kwargs, framework)
+                called = await asyncio.to_thread(before, args, kwargs, framework)
                 token = enter()
                 try:
                     result = await original(*args, **kwargs)
                 finally:
                     _active_runs.reset(token)
-                await asyncio.to_thread(after, result, framework)
+                await asyncio.to_thread(after, result, framework, called)
                 return result
 
             return wrapped
@@ -297,13 +316,13 @@ def sync_around(before, after, framework: str):
         def wrapped(*args, **kwargs):
             if nested():
                 return original(*args, **kwargs)
-            before(args, kwargs, framework)
+            called = before(args, kwargs, framework)
             token = enter()
             try:
                 result = original(*args, **kwargs)
             finally:
                 _active_runs.reset(token)
-            return maybe_awaitable_after(result, lambda value: after(value, framework))
+            return maybe_awaitable_after(result, lambda value: after(value, framework, called))
 
         return wrapped
 
