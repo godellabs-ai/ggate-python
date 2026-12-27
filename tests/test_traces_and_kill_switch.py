@@ -1,7 +1,11 @@
 """One conversation is one session, each event holds only its own text, and the Kill Switch stops agents."""
 import asyncio
 import base64
-from types import SimpleNamespace
+import inspect
+import sys
+import threading
+from functools import partial
+from types import ModuleType, SimpleNamespace
 
 import pytest
 
@@ -20,6 +24,7 @@ from ggate.adapters.dspy import wrap_module
 from ggate.adapters.haystack import _answer_text
 from ggate.adapters.llamaindex import GgateLlamaIndexCallbackHandler
 from ggate.adapters.openai import wrap_client
+from ggate.adapters.semantic_kernel import SemanticKernelMonitor
 from ggate.core.client import Client
 from ggate.core.config import Config
 
@@ -174,6 +179,319 @@ def test_strip_prompt_echo_keeps_an_answer_that_merely_starts_alike():
 def test_autogen_response_excludes_the_task():
     result = SimpleNamespace(messages=[SimpleNamespace(source="user", content="the task"), SimpleNamespace(source="assistant", content="the answer")])
     assert _task_result_to_text(result) == "the answer"
+
+
+def test_ag2_preview_reply_records_its_text_and_not_its_content_method():
+    class Reply:
+        response = SimpleNamespace(content="the answer", model="m")
+
+        async def content(self):
+            return self.response.content
+
+    class Agent:
+        async def ask(self, *msg):
+            return Reply()
+
+    console = Console()
+    asyncio.run(wrap_agent(Agent(), sdk_client=client(console)).ask("q"))
+    assert console.texts() == ["q", "the answer"]
+
+
+class Ag2Agent:
+    """An AG2 1.x agent: a turn runs its middleware, and only `ask` and `run` are its own methods."""
+
+    __module__ = "ag2.plugin"
+
+    def __init__(self, answer="the answer"):
+        self.middleware, self.answer, self.model_calls = [], answer, 0
+
+    def insert_middleware(self, middleware):
+        self.middleware.insert(0, middleware)
+
+    async def turn(self, *parts, model="m-1"):
+        async def call_model(event, context):
+            self.model_calls += 1
+            return SimpleNamespace(content=self.answer, model="m-answer")
+
+        parts = [SimpleNamespace(content=part) if isinstance(part, str) else part for part in parts]
+        event = SimpleNamespace(parts=parts) if parts else SimpleNamespace(results=["a tool's"])
+        context = SimpleNamespace(dependencies={"model-config": SimpleNamespace(model=model)})
+        turn = call_model
+        for factory in reversed(self.middleware):
+            turn = partial(factory(event, context).on_turn, turn)
+        return SimpleNamespace(response=await turn(event, context), ask=self.turn)
+
+    async def ask(self, *msg):
+        return await self.turn(*msg)
+
+    def run(self, *msg):
+        run = SimpleNamespace(task=None)
+        run.start = lambda: setattr(run, "task", run.task or asyncio.ensure_future(self.turn(*msg)))
+        return run
+
+
+@pytest.fixture
+def ag2(monkeypatch):
+    class BaseMiddleware:
+        def __init__(self, event, context):
+            pass
+
+    for name, values in {"ag2": {}, "ag2.middleware": {"BaseMiddleware": BaseMiddleware}, "ag2.utils": {"MODEL_CONFIG_CONTEXT_DEPENDENCY_KEY": "model-config"}}.items():
+        module = ModuleType(name)
+        vars(module).update(values)
+        monkeypatch.setitem(sys.modules, name, module)
+
+
+def test_ag2_records_every_turn_wherever_it_starts(ag2):
+    console = Console()
+    agent = Ag2Agent()
+    for _ in range(2):  # instrumenting an agent again does not record it twice
+        agent = wrap_agent(agent, sdk_client=client(console))
+
+    async def scenario():
+        reply = await agent.ask("one")
+        await reply.ask("two", model="m-2")
+        # `run` returns first, and an app that reads its stream never asks for the result.
+        run = agent.run("three")
+        assert len(console.events) == 4
+        run.start()
+        await run.task
+        await agent.turn()  # resumed from tool results: the user said nothing new
+
+    asyncio.run(scenario())
+    assert console.texts() == ["one", "the answer", "two", "the answer", "three", "the answer", "the answer"]
+    assert [event["source"]["model"] for event in console.events] == ["m-1", "m-1", "m-2", "m-2", "m-1", "m-1", "m-1"]
+
+
+def test_ag2_prompt_holds_every_part_of_the_request(ag2):
+    console = Console()
+    agent = wrap_agent(Ag2Agent(), sdk_client=client(console))
+    BinaryInput = type("BinaryInput", (SimpleNamespace,), {})
+    image = BinaryInput(data=b"\x89PNG\r\n\x1a\n", media_type="image/png")
+    asyncio.run(agent.ask("first", SimpleNamespace(data={"order": "A-7"}), image, "second"))
+    prompt = console.events[0]["payload"]
+    assert prompt["text"] == "first\nA-7\nsecond"
+    assert [attachment["mime_type"] for attachment in prompt["attachments"]] == ["image/png"]
+
+
+def test_ag2_block_fails_the_turn(ag2):
+    async def scenario():
+        agent = wrap_agent(Ag2Agent(), sdk_client=client(Console()))
+        with pytest.raises(GgateBlockedError):
+            await agent.ask("DENY")
+        assert agent.model_calls == 0
+        run = wrap_agent(Ag2Agent("DENY"), sdk_client=client(Console())).run("q")
+        run.start()
+        for _ in range(2):
+            with pytest.raises(GgateBlockedError):
+                await run.task
+
+    asyncio.run(scenario())
+
+
+class RunResponse:
+    """What AG2 0.x's `run` returns while the chat runs in a thread: its events end with the answer."""
+
+    summary = None
+
+    def __init__(self, chat):
+        self.chat = chat
+
+    @property
+    def events(self):
+        self.chat.join()
+        yield SimpleNamespace(content="a message")
+        yield SimpleNamespace(content=SimpleNamespace(summary=self.chat.answer))
+
+    def process(self):
+        self.seen = list(self.events)
+
+
+class AsyncRunResponse(RunResponse):
+    @property
+    async def messages(self):
+        raise AssertionError("an awaitable, not a list")
+
+    @property
+    async def events(self):
+        yield SimpleNamespace(content="a message")
+        yield SimpleNamespace(content=SimpleNamespace(summary=await self.chat))
+
+    async def process(self):
+        self.seen = [event async for event in self.events]
+
+
+class ConversableAgent:
+    """AG2 0.x: a run chats by itself, with an executor it makes when there is no recipient."""
+
+    def __init__(self, answer="the answer"):
+        self.answer, self.llm_config, self.run_executor = answer, False, None
+
+    def initiate_chat(self, recipient, message=None):
+        return SimpleNamespace(summary=self.answer)
+
+    async def a_initiate_chat(self, recipient, message=None):
+        return SimpleNamespace(summary=self.answer)
+
+    def _with(self, recipient):
+        self.run_executor = self.run_executor or SimpleNamespace(llm_config=False)
+        return recipient or self.run_executor
+
+    def run(self, recipient=None, message=None, msg_to="agent", **kwargs):
+        def chat():
+            chats_itself = recipient or msg_to == "user"
+            chat = self.initiate_chat if chats_itself else ConversableAgent(self.answer).initiate_chat
+            thread.answer = chat(self._with(recipient), message=message, **(kwargs if recipient else {})).summary
+
+        thread = threading.Thread(target=chat)
+        thread.start()
+        return RunResponse(thread)
+
+    async def a_run(self, recipient=None, message=None):
+        async def chat():
+            return (await self.a_initiate_chat(self._with(recipient), message=message)).summary
+
+        return AsyncRunResponse(asyncio.create_task(chat()))
+
+
+@pytest.mark.parametrize("recipient", [None, SimpleNamespace(llm_config=False)])
+def test_ag2_run_records_one_prompt_and_the_answer_at_its_end(recipient):
+    async def async_run(agent):
+        response = await agent.a_run(recipient, message="q")
+        assert type(response).__name__ == "AsyncRunResponse"
+        await response.process()
+        return response
+
+    def run(agent):
+        response = agent.run(recipient, message="q")
+        assert console.texts() == ["q"]
+        response.process()
+        return response
+
+    for drive in (run, lambda agent: asyncio.run(async_run(agent))):
+        console = Console()
+        agent = wrap_agent(ConversableAgent(), sdk_client=client(console))
+        agent = wrap_agent(agent, sdk_client=client(console))
+        with ggate.session("conv-1"):
+            assert len(drive(agent).seen) == 2
+        assert console.texts() == ["q", "the answer"]
+        assert console.sessions() == {"conv-1"}
+        with pytest.raises(GgateBlockedError):
+            drive(wrap_agent(ConversableAgent("DENY"), sdk_client=client(console := Console())))
+
+
+def test_ag2_chats_are_recorded_beside_runs():
+    console = Console()
+    agent = wrap_agent(ConversableAgent(), sdk_client=client(console))
+    other = SimpleNamespace(llm_config=False)
+    agent.run(other, message="one").process()
+    agent.initiate_chat(other, message="two")
+    asyncio.run(agent.a_initiate_chat(other, message="three"))
+    agent.run(message="four", msg_to="user").process()
+    agent.initiate_chat(agent.run_executor, message="five")
+    assert console.texts() == [text for prompt in ("one", "two", "three", "four", "five") for text in (prompt, "the answer")]
+
+
+def test_ag2_run_of_a_subclass_gets_only_the_arguments_it_takes():
+    class Agent(ConversableAgent):
+        def run(self, recipient, message):
+            return super().run(recipient, message=message)
+
+    agent = wrap_agent(Agent(), sdk_client=client(Console()))
+    assert len(list(agent.run(SimpleNamespace(llm_config=False), message="q").events)) == 2
+
+
+# ---- Semantic Kernel streams --------------------------------------------------------------------
+
+
+def kernel_stream(console, stream, function="KernelFunctionFromPrompt"):
+    """What the kernel iterates after the filter saw a streaming call, which is before the first chunk."""
+    monitor = SemanticKernelMonitor(sdk_client=client(console))
+    context = SimpleNamespace(function=type(function, (), {"name": "ask"})(), arguments={}, result=SimpleNamespace(value=None))
+
+    async def invoke(context):
+        context.result.value = stream
+
+    async def filtered():
+        await monitor.function_invocation_filter(context, invoke)
+        return context.result.value
+
+    return filtered()
+
+
+def model_chunk(*pieces):
+    return [SimpleNamespace(content=text, choice_index=index, ai_model_id="m-answer") for index, text in enumerate(pieces)]
+
+
+def test_semantic_kernel_stream_is_recorded_as_text_when_it_ends():
+    chunks = [model_chunk(""), model_chunk("the ", "an"), model_chunk("answer", "other")]
+
+    async def model():
+        for chunk in chunks:
+            yield chunk
+
+    async def scenario():
+        console, seen = Console(), []
+        stream = await kernel_stream(console, model())
+        assert inspect.isasyncgen(stream)  # the kernel iterates nothing else
+        async for chunk in stream:
+            assert console.events == []
+            seen.append(chunk)
+        assert all(got is sent for got, sent in zip(seen, chunks, strict=True))
+        assert console.texts() == ["the answer\nanother"]
+        assert console.events[0]["source"]["model"] == "m-answer"
+
+    asyncio.run(scenario())
+
+
+def test_semantic_kernel_stream_stops_on_a_block_after_its_last_chunk():
+    async def model():
+        yield model_chunk("DE")
+        yield model_chunk("NY")
+
+    async def scenario():
+        seen = []
+        with pytest.raises(GgateBlockedError):
+            async for chunk in await kernel_stream(Console(), model()):
+                seen.append(chunk[0].content)
+        assert seen == ["DE", "NY"]
+
+    asyncio.run(scenario())
+
+
+def test_semantic_kernel_stream_left_early_is_closed_and_not_recorded():
+    closed = []
+
+    async def model():
+        try:
+            yield model_chunk("the ")
+            yield model_chunk("answer")
+        finally:
+            closed.append(True)
+
+    async def scenario():
+        console = Console()
+        stream = await kernel_stream(console, model())
+        await anext(stream)
+        await stream.aclose()
+        assert closed == [True] and console.events == []
+
+    asyncio.run(scenario())
+
+
+def test_semantic_kernel_streaming_plugin_function_records_its_result():
+    async def ticks():
+        yield "tick "
+        yield "tock"
+
+    async def scenario():
+        for stream in (ticks(), (part for part in ("tick ", "tock"))):
+            console = Console()
+            assert [part async for part in await kernel_stream(console, stream, "KernelFunctionFromMethod")] == ["tick ", "tock"]
+            assert console.surfaces() == ["mcp_tool", "tool_result"]
+            assert console.events[1]["payload"]["output"] == "tick tock"
+
+    asyncio.run(scenario())
 
 
 def test_haystack_agent_response_excludes_the_conversation():
