@@ -24,7 +24,9 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import io
 import json
+import logging
 import math
 import mimetypes
 import os
@@ -37,13 +39,15 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, Iterable, Iterator, List, Mapping, Optional, Tuple
+from typing import Any, BinaryIO, Dict, Iterable, Iterator, List, Mapping, Optional, Tuple
 from urllib.parse import urlparse
 
 from .config import Config
 from .redactor import RedactionSummary, redact_text, sha256_hex
 
-SDK_VERSION = "0.8.1"
+SDK_VERSION = "0.9.0"
+
+logger = logging.getLogger("ggate")
 
 # Normalized to the Rust `std::env::consts` vocabulary the rest of the fleet reports
 # (platform_os is a Console dimension, so casing must match the hook collectors).
@@ -59,6 +63,8 @@ _TOOL_RESULT_KINDS = {"shell", "file_read", "web", "mcp", "other"}
 # The arguments a tool result carries: enough to name the record its call read, never a file body.
 _MAX_ARGUMENT_CHARS = 2048
 _MAX_ARGUMENTS = 32
+#: How much of a downloaded file is sent. Its size and SHA-256 are always those of the whole file.
+MAX_DOWNLOAD_BYTES = 16 * 1024 * 1024
 _TOKEN_USAGE_KEYS = ("input_tokens", "output_tokens", "cache_read_tokens", "cache_creation_tokens")
 
 _context: ContextVar[Dict[str, Any]] = ContextVar("ggate_context", default={})
@@ -97,7 +103,6 @@ class Attachment:
 
 def attachment_from_path(path: str | os.PathLike[str], *, source: str = "upload", config: Config) -> Attachment:
     file_path = Path(path)
-    stat = file_path.stat()
     text = None
     content_base64 = None
     redaction_count = None
@@ -105,21 +110,8 @@ def attachment_from_path(path: str | os.PathLike[str], *, source: str = "upload"
     mime_type = mimetypes.guess_type(file_path.name)[0]
     mime_type = {"audio/x-wav": "audio/wav"}.get(mime_type, mime_type)
 
-    captured = bytearray()
-    hasher = hashlib.sha256()
     with file_path.open("rb") as handle:
-        while True:
-            chunk = handle.read(65536)
-            if not chunk:
-                break
-            hasher.update(chunk)
-            if len(captured) <= config.max_file_bytes:
-                needed = config.max_file_bytes + 1 - len(captured)
-                captured.extend(chunk[:needed])
-    data = bytes(captured)
-    truncated = len(data) > config.max_file_bytes
-    data = data[: config.max_file_bytes]
-    digest = hasher.hexdigest()
+        data, size, digest = _read_capped(handle, config.max_file_bytes)
     if config.capture_file_text and (mime_type or "").startswith("text/"):
         raw = data.decode("utf-8", errors="replace")
         text, redaction_count = redact_text(raw) if config.redact else (raw, 0)
@@ -131,15 +123,27 @@ def attachment_from_path(path: str | os.PathLike[str], *, source: str = "upload"
     return Attachment(
         filename=file_path.name,
         mime_type=mime_type,
-        size=stat.st_size,
+        size=size,
         sha256=digest,
         source=source,
         capture=capture,
         text=text,
         content_base64=content_base64,
-        truncated=truncated,
+        truncated=size > len(data),
         redaction_count=redaction_count,
     )
+
+
+def _read_capped(handle: BinaryIO, limit: int) -> Tuple[bytes, int, str]:
+    """The first ``limit`` bytes of a file, and the size and SHA-256 of all of it."""
+    head = bytearray()
+    size = 0
+    hasher = hashlib.sha256()
+    while chunk := handle.read(65536):
+        hasher.update(chunk)
+        size += len(chunk)
+        head += chunk[: max(0, limit - len(head))]
+    return bytes(head), size, hasher.hexdigest()
 
 
 @dataclass(frozen=True)
@@ -360,6 +364,44 @@ class RuntimeEventBuilder:
             "content": content,
         }
         return self._event("pre", payload, primary_text=content or path, **metadata)
+
+    def download(
+        self,
+        path: Optional[str | os.PathLike[str]] = None,
+        *,
+        url: str,
+        content: Optional[bytes] = None,
+        filename: Optional[str] = None,
+        **metadata,
+    ) -> Tuple[Dict[str, Any], RedactionSummary, List[Dict[str, Any]]]:
+        """The ``file_write`` event of a download, and the file to scan with it (none when it cannot be read)."""
+        if path is None and content is None:
+            raise ValueError("a download needs the path or the content of the file")
+        name = filename or (Path(path).name if path is not None else str(url).split("?")[0].split("/")[-1] or "download")
+        size = None
+        downloads: List[Dict[str, Any]] = []
+        try:
+            with open(path, "rb") if content is None else io.BytesIO(content) as handle:
+                data, size, digest = _read_capped(handle, MAX_DOWNLOAD_BYTES)
+        except (OSError, ValueError) as exc:
+            logger.warning("ggate: a downloaded file could not be read, so it is not scanned: %s", exc)
+        else:
+            file = Attachment(
+                filename=name,
+                mime_type=mimetypes.guess_type(name)[0],
+                size=size,
+                sha256=digest,
+                source="file_ref",
+                capture="content",
+                content_base64=base64.b64encode(data).decode("ascii"),
+                truncated=size > len(data),
+            )
+            source = redact_text(str(url))[0] if self.config.redact else str(url)
+            downloads.append({"downloaded_from": source, **file.to_json()})
+        event, redaction = self.file_event(
+            str(path) if path is not None else name, action="write", content_len=size, **metadata
+        )
+        return event, redaction, downloads
 
     def tool_call(
         self,

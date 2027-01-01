@@ -25,7 +25,7 @@ class _RecordingTransport(ConsoleTransport):
         super().__init__(config)
         self.urls = []
 
-    def _urlopen(self, request):
+    def _urlopen(self, request, timeout=None):
         self.urls.append(request.full_url)
         if request.full_url.endswith("/api/v1/detection-engine/token"):
             return _Response(

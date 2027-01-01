@@ -14,7 +14,7 @@ The Node.js SDK is [godellabs-ai/ggate-node](https://github.com/godellabs-ai/gga
 
 ## Release compatibility
 
-SDK **0.8.1** targets Gödel Gate Console **0.8.1**.
+SDK **0.9.0** targets Gödel Gate Console **0.9.0**.
 Install a release tag rather than the moving default branch. Keep the SDK release selected by your Console when maintaining an older deployment.
 SDK patch releases may advance independently within **0.7.x**. Keep an older SDK release for an older Console and validate minor upgrades together.
 
@@ -87,7 +87,7 @@ to nested explicit scans and is isolated between concurrent turns.
 ## Install
 
 ```bash
-python -m pip install "ggate @ git+https://github.com/godellabs-ai/ggate-python.git@v0.8.1"
+python -m pip install "ggate @ git+https://github.com/godellabs-ai/ggate-python.git@v0.9.0"
 ```
 
 The core package has no dependencies. Framework adapters import the framework you already use;
@@ -250,7 +250,7 @@ tool-result scans). Queued calls return an immediate local pass with `document_i
 
 Async applications have `await`-able twins of every scan call (`scan_prompt_async`,
 `scan_response_async`, `scan_tool_call_async`, `scan_tool_result_async`, `scan_file_async`,
-`scan_shell_async`, and `scan_web_async`).
+`scan_download_async`, `scan_shell_async`, and `scan_web_async`).
 
 ### Scan coverage and file classification
 
@@ -266,13 +266,42 @@ and resolution provenance). An `unavailable` file-classification status is not a
 `pipeline_status`, `file_classification`, and topic `resolution` are dictionaries; the existing
 taxonomy and sensitivity fields remain dataclasses.
 
+### Downloaded files
+
+The Console can scan the files an agent downloads for malware. This needs Console 0.9.0 or later, and it
+is off until an administrator turns on its policy in the Console. An older Console records the same
+events without the scan. No adapter does this by itself: call it where your application saves a
+download, before the file is opened or run, with the file's path or its bytes:
+
+```python
+decision = ggate.scan_download("/tmp/setup.sh", url="https://example.com/setup.sh", enforce=True)
+decision = ggate.scan_download(url="https://example.com/setup.sh", content=response.content, enforce=True)
+```
+
+`decision.agent_notice` is text for the agent, set when the downloaded file alone decided the verdict:
+
+- `warn`: nothing is stopped. Add the notice to what the model reads next, and the agent decides what
+  to do.
+- `block`: the file must not be used, and the agent has to ask the user. `GgateBlockedError` has the
+  notice as its message.
+- A policy that only monitors gives `pass` and no notice.
+
+What is sent:
+
+- The first 16 MiB, with the size and SHA-256 of the whole file. The Console does not store the file.
+- The file is sent even when `GGATE_CAPTURE_FILE_TEXT` is off, because the call asks for this file to be
+  scanned. `GGATE_REDACT` masks secrets in the URL, not in the file.
+- A download scan waits up to 30 seconds, or `GGATE_TIMEOUT_MS` if that is longer.
+- If the path cannot be read, the SDK logs a warning and records the event; the file is not scanned.
+
 ## Latency and failure semantics
 
 Transport failures fail open; missing agent identity and explicit block enforcement can still raise errors:
 
 - **Sync mode** blocks prompt, tool-call, file, shell, and web scans until the verdict. `GGATE_TIMEOUT_MS` (default 4000) applies to each HTTP request
   (Python uses a socket-operation timeout), not a whole-scan deadline. Token exchange, refresh,
-  and retries can add to the total time. Raise it for attachments that need extraction or OCR. Responses and tool results are
+  and retries can add to the total time. Raise it for attachments that need extraction or OCR. A scan that carries a
+  downloaded file uses at least 30 seconds. Responses and tool results are
   queued by default; pass `wait=True` to receive classification, or `enforce=True` for a
   block-capable tool-result boundary.
 - **Async mode** (`ggate.init(mode="async")`) queues preflight scans and returns an immediate local
@@ -315,7 +344,7 @@ that machine's other collectors. Environment variables:
 | `GGATE_CONSOLE_URL` | Console base URL override, e.g. `https://godel-gate.example.com` | config `api_url` |
 | `GGATE_API_KEY` | Legacy environment fallback for the Console IAM API key | config `api_key` first |
 | `GGATE_CONSOLE_CA_CERT` | PEM CA used to verify a private-CA Console | system trust |
-| `GGATE_TIMEOUT_MS` | per-request timeout (Python: socket-operation timeout) | 4000 |
+| `GGATE_TIMEOUT_MS` | per-request timeout (Python: socket-operation timeout); at least 30 seconds for `scan_download` | 4000 |
 | `GGATE_DISABLED` | `1` disables the SDK entirely | off |
 | `GGATE_HOME` | where the device config is looked for | `~/.ggate` |
 | `GGATE_CONFIG` | device config.yaml path (identity defaults only) | `$GGATE_HOME/config.yaml` |

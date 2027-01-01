@@ -154,6 +154,9 @@ class Decision:
     console_outage_action: Optional[str] = None
     console_outage_fallback: Optional[str] = None
     model_status: Optional[Dict[str, Any]] = None
+    #: What to tell the agent about a file it downloaded. Set only when that alone decided the verdict.
+    #: After a ``warn`` the agent decides what to do; after a ``block`` it asks the user.
+    agent_notice: Optional[str] = None
 
     @property
     def blocked(self) -> bool:
@@ -254,6 +257,7 @@ class Decision:
             pipeline_status=value.get("pipeline_status"),
             model_status=value.get("model_status"),
             media_gate=value.get("media_gate"),
+            agent_notice=value.get("agent_notice") or None,
         )
 
     def to_json(self) -> Dict[str, Any]:
@@ -282,4 +286,6 @@ class Decision:
             data["pipeline_status"] = self.pipeline_status
         if self.media_gate is not None:
             data["media_gate"] = self.media_gate
+        if self.agent_notice is not None:
+            data["agent_notice"] = self.agent_notice
         return data

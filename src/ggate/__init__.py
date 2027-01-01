@@ -13,7 +13,7 @@ from .core.decision import (
 from .core.event import Attachment, event_context, session
 from .exceptions import GgateAgentContainedError, GgateBlockedError, GgateError, GgateTransportError
 
-__version__ = "0.8.1"
+__version__ = "0.9.0"
 
 
 def instrument(framework: str, **kwargs):
@@ -93,6 +93,14 @@ async def scan_file_async(path: str, **kwargs) -> Decision:
     return await get_client().scan_file_async(path, **kwargs)
 
 
+def scan_download(path: str | None = None, **kwargs) -> Decision:
+    return get_client().scan_download(path, **kwargs)
+
+
+async def scan_download_async(path: str | None = None, **kwargs) -> Decision:
+    return await get_client().scan_download_async(path, **kwargs)
+
+
 def scan_shell(command: str, **kwargs) -> Decision:
     return get_client().scan_shell(command, **kwargs)
 
@@ -156,6 +164,8 @@ __all__ = [
     "init",
     "instrument",
     "monitor",
+    "scan_download",
+    "scan_download_async",
     "scan_file",
     "scan_file_async",
     "scan_prompt",

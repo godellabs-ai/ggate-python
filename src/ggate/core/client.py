@@ -64,6 +64,12 @@ _UNCONFIGURED = (
 )
 
 
+def _scan_request(event, redaction, downloads) -> dict:
+    """One scan, with the downloaded files that go beside its event when there are any."""
+    request = {"op": "scan_text", "event": event, "redaction": redaction}
+    return {**request, "downloads": downloads} if downloads else request
+
+
 class _Breaker:
     """Skip the Console for `cooldown` seconds after a sync-scan failure, answering as that failure did."""
 
@@ -294,6 +300,47 @@ class Client:
         )
         return self._finish(decision, enforce)
 
+    def scan_download(
+        self,
+        path: Optional[str] = None,
+        *,
+        url: str,
+        content: Optional[bytes] = None,
+        filename: Optional[str] = None,
+        enforce: bool = False,
+        **metadata,
+    ) -> Decision:
+        """Scan a file the agent downloaded from ``url`` for malware, given by its path or its bytes.
+
+        The first 16 MiB of the file are sent, whatever ``capture_file_text`` and ``redact`` say: calling
+        this asks for the file to be scanned. The Console does not store them. When the path cannot be
+        read, only the event is sent.
+        """
+        event, redaction, downloads = self.builder.download(path, url=url, content=content, filename=filename, **metadata)
+        decision = self._send_or_queue(
+            event, redaction.to_json(), wait=self.config.mode == "sync" or enforce, downloads=downloads
+        )
+        return self._finish(decision, enforce)
+
+    async def scan_download_async(
+        self,
+        path: Optional[str] = None,
+        *,
+        url: str,
+        content: Optional[bytes] = None,
+        filename: Optional[str] = None,
+        enforce: bool = False,
+        **metadata,
+    ) -> Decision:
+        """Async counterpart of scan_download. The file is read off the event loop."""
+        event, redaction, downloads = await asyncio.to_thread(
+            self.builder.download, path, url=url, content=content, filename=filename, **metadata
+        )
+        decision = await self._send_or_queue_async(
+            event, redaction.to_json(), wait=self.config.mode == "sync" or enforce, downloads=downloads
+        )
+        return self._finish(decision, enforce)
+
     def scan_shell(self, command: str, *, argv=None, enforce: bool = False, **metadata) -> Decision:
         event, redaction = self.builder.shell(command, argv=argv, **metadata)
         decision = self._send_or_queue(event, redaction.to_json(), wait=self.config.mode == "sync" or enforce)
@@ -417,13 +464,13 @@ class Client:
         with self._containment_guard:
             return self._containments.get(subject)
 
-    def _send_or_queue(self, event, redaction, *, wait: bool) -> Decision:
+    def _send_or_queue(self, event, redaction, *, wait: bool, downloads=None) -> Decision:
         if not self.config.enabled:
             return Decision.pass_()
         identity = self._workload_identity.get()
         if identity:
             event["workload_identity"] = identity
-        request = {"op": "scan_text", "event": event, "redaction": redaction}
+        request = _scan_request(event, redaction, downloads)
         subject = self._subject(event)
         if not wait and self._held(subject) is None:
             self.queue.submit(request)
@@ -445,13 +492,13 @@ class Client:
         self._breaker.reset()
         return decision
 
-    async def _send_or_queue_async(self, event, redaction, *, wait: bool) -> Decision:
+    async def _send_or_queue_async(self, event, redaction, *, wait: bool, downloads=None) -> Decision:
         if not self.config.enabled:
             return Decision.pass_()
         identity = await asyncio.to_thread(self._workload_identity.get)
         if identity:
             event["workload_identity"] = identity
-        request = {"op": "scan_text", "event": event, "redaction": redaction}
+        request = _scan_request(event, redaction, downloads)
         subject = self._subject(event)
         if not wait and self._held(subject) is None:
             self.queue.submit(request)
