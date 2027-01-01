@@ -53,6 +53,15 @@ checks use `before_delivery` (or `enforce`) while content is still withheld.
 - Generated files are captured when they pass through visible file APIs or framework payloads. If a
   framework writes directly to disk without an event or API object, the customer must call
   `scan_file(...)` or attach generated-file metadata manually.
+- A warning about a package or a downloaded file (`decision.agent_notice`) is added to the tool result the
+  model reads by the Semantic Kernel and CrewAI adapters, ModelGuard, the model-client hooks and the
+  AgentCore Gateway interceptor. The OpenAI Chat Completions adapter adds it for the last tool result of a
+  request only. LangChain callbacks cannot change a tool's result, and neither can the event listener used
+  with CrewAI releases that have no execution hooks: read `decision.agent_notice` from your own
+  `scan_tool_call(...)` there.
+- In sync mode the CrewAI adapter waits for the scan of each tool result, so that its notice is there
+  before the model reads the result.
+- Files an agent downloads are scanned for malware only when the application calls `scan_download(...)`.
 - Python-only frameworks are intentionally not exposed as Node adapters.
 - SDK events emit `agent_source: "agent-framework"`; the precise framework remains in
   `collector.labels.framework` and `source.client` for connector/UI resolution.

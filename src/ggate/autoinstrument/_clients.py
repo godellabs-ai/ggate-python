@@ -169,11 +169,16 @@ class Hook:
             answer = self.construct("response", reply)
         return _Raw(None, answer) if raw else answer
 
-    def _forward_kwargs(self, kwargs, verdict):
+    def _forward_kwargs(self, kwargs, body, verdict):
         if not verdict.changed:
             return kwargs
         key = _HISTORY[self.fmt]
-        return {**kwargs, key: verdict.body[key]}
+        if not isinstance(kwargs.get(key), (list, tuple)):
+            return kwargs
+        # Only what changed is replaced: the JSON copy of an SDK's message object spells out its unset
+        # fields as null, which providers reject.
+        history = [original if new == old else new for original, old, new in zip(kwargs[key], body[key], verdict.body[key])]
+        return {**kwargs, key: history}
 
     # -- response ----------------------------------------------------------------------------
 
@@ -209,7 +214,7 @@ class Hook:
             guard, meta, body, verdict = self._check_request(resource, kwargs)
             if verdict.blocked:
                 return self._blocked(guard, body, verdict, raw)
-            result = original(resource, **self._forward_kwargs(kwargs, verdict))
+            result = original(resource, **self._forward_kwargs(kwargs, body, verdict))
             if raw:
                 answer = result.parse()
                 if kwargs.get("stream"):
@@ -234,7 +239,7 @@ class Hook:
             guard, meta, body, verdict = await asyncio.to_thread(self._check_request, resource, kwargs)
             if verdict.blocked:
                 return self._blocked(guard, body, verdict, raw)
-            result = await original(resource, **self._forward_kwargs(kwargs, verdict))
+            result = await original(resource, **self._forward_kwargs(kwargs, body, verdict))
             if raw:
                 answer = result.parse()
                 if kwargs.get("stream"):

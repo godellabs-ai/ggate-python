@@ -64,6 +64,11 @@ _UNCONFIGURED = (
 )
 
 
+def _scan_request(event, redaction, beside: Mapping[str, Any]) -> dict:
+    """One scan, with what goes beside its event (``tool_input``, ``downloads``) when there is any."""
+    return {"op": "scan_text", "event": event, "redaction": redaction, **{key: value for key, value in beside.items() if value}}
+
+
 class _Breaker:
     """Skip the Console for `cooldown` seconds after a sync-scan failure, answering as that failure did."""
 
@@ -200,14 +205,24 @@ class Client:
         decision = await self._send_or_queue_async(event, redaction.to_json(), wait=wait or enforce or bool(metadata.get("before_delivery")))
         return self._finish(decision, enforce)
 
-    def scan_tool_call(self, tool: str, *, input_summary=None, enforce: bool = False, **metadata) -> Decision:
+    def scan_tool_call(self, tool: str, *, input_summary=None, input=None, enforce: bool = False, **metadata) -> Decision:
+        """Scan a tool call before it runs.
+
+        ``input_summary`` is what the Console shows and stores. ``input`` is the call's arguments (a mapping,
+        or its JSON text), for a summary that is text without the argument names: from a call that runs a
+        command or writes a file, those arguments are sent beside the event, so the Console can check the
+        packages they bring in. The Console does not store them. No other call sends anything more.
+        """
         event, redaction = self.builder.tool_call(tool, input_summary=input_summary, **metadata)
-        decision = self._send_or_queue(event, redaction.to_json(), wait=self.config.mode == "sync" or enforce)
+        decision = self._send_or_queue(event, redaction.to_json(), wait=self.config.mode == "sync" or enforce,
+                                       tool_input=self.builder.tool_input(input, event))
         return self._finish(decision, enforce)
 
-    async def scan_tool_call_async(self, tool: str, *, input_summary=None, enforce: bool = False, **metadata) -> Decision:
+    async def scan_tool_call_async(self, tool: str, *, input_summary=None, input=None, enforce: bool = False, **metadata) -> Decision:
+        """Async counterpart of scan_tool_call."""
         event, redaction = self.builder.tool_call(tool, input_summary=input_summary, **metadata)
-        decision = await self._send_or_queue_async(event, redaction.to_json(), wait=self.config.mode == "sync" or enforce)
+        decision = await self._send_or_queue_async(event, redaction.to_json(), wait=self.config.mode == "sync" or enforce,
+                                                   tool_input=self.builder.tool_input(input, event))
         return self._finish(decision, enforce)
 
     def scan_memory_write(self, content, *, store: str = "memory", operation: str = "put", enforce: bool = True, **metadata) -> Decision:
@@ -291,6 +306,47 @@ class Client:
         )
         decision = await self._send_or_queue_async(
             event, redaction.to_json(), wait=self.config.mode == "sync" or enforce
+        )
+        return self._finish(decision, enforce)
+
+    def scan_download(
+        self,
+        path: Optional[str] = None,
+        *,
+        url: str,
+        content: Optional[bytes] = None,
+        filename: Optional[str] = None,
+        enforce: bool = False,
+        **metadata,
+    ) -> Decision:
+        """Scan a file the agent downloaded from ``url`` for malware, given by its path or its bytes.
+
+        The first 16 MiB of the file are sent, whatever ``capture_file_text`` and ``redact`` say: calling
+        this asks for the file to be scanned. The Console does not store them. When the path cannot be
+        read, only the event is sent.
+        """
+        event, redaction, downloads = self.builder.download(path, url=url, content=content, filename=filename, **metadata)
+        decision = self._send_or_queue(
+            event, redaction.to_json(), wait=self.config.mode == "sync" or enforce, downloads=downloads
+        )
+        return self._finish(decision, enforce)
+
+    async def scan_download_async(
+        self,
+        path: Optional[str] = None,
+        *,
+        url: str,
+        content: Optional[bytes] = None,
+        filename: Optional[str] = None,
+        enforce: bool = False,
+        **metadata,
+    ) -> Decision:
+        """Async counterpart of scan_download. The file is read off the event loop."""
+        event, redaction, downloads = await asyncio.to_thread(
+            self.builder.download, path, url=url, content=content, filename=filename, **metadata
+        )
+        decision = await self._send_or_queue_async(
+            event, redaction.to_json(), wait=self.config.mode == "sync" or enforce, downloads=downloads
         )
         return self._finish(decision, enforce)
 
@@ -417,13 +473,13 @@ class Client:
         with self._containment_guard:
             return self._containments.get(subject)
 
-    def _send_or_queue(self, event, redaction, *, wait: bool) -> Decision:
+    def _send_or_queue(self, event, redaction, *, wait: bool, **beside) -> Decision:
         if not self.config.enabled:
             return Decision.pass_()
         identity = self._workload_identity.get()
         if identity:
             event["workload_identity"] = identity
-        request = {"op": "scan_text", "event": event, "redaction": redaction}
+        request = _scan_request(event, redaction, beside)
         subject = self._subject(event)
         if not wait and self._held(subject) is None:
             self.queue.submit(request)
@@ -445,13 +501,13 @@ class Client:
         self._breaker.reset()
         return decision
 
-    async def _send_or_queue_async(self, event, redaction, *, wait: bool) -> Decision:
+    async def _send_or_queue_async(self, event, redaction, *, wait: bool, **beside) -> Decision:
         if not self.config.enabled:
             return Decision.pass_()
         identity = await asyncio.to_thread(self._workload_identity.get)
         if identity:
             event["workload_identity"] = identity
-        request = {"op": "scan_text", "event": event, "redaction": redaction}
+        request = _scan_request(event, redaction, beside)
         subject = self._subject(event)
         if not wait and self._held(subject) is None:
             self.queue.submit(request)

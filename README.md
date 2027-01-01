@@ -14,7 +14,7 @@ The Node.js SDK is [godellabs-ai/ggate-node](https://github.com/godellabs-ai/gga
 
 ## Release compatibility
 
-SDK **0.8.1** targets Gödel Gate Console **0.8.1**.
+SDK **0.9.0** targets Gödel Gate Console **0.9.0**.
 Install a release tag rather than the moving default branch. Keep the SDK release selected by your Console when maintaining an older deployment.
 SDK patch releases may advance independently within **0.7.x**. Keep an older SDK release for an older Console and validate minor upgrades together.
 
@@ -87,7 +87,7 @@ to nested explicit scans and is isolated between concurrent turns.
 ## Install
 
 ```bash
-python -m pip install "ggate @ git+https://github.com/godellabs-ai/ggate-python.git@v0.8.1"
+python -m pip install "ggate @ git+https://github.com/godellabs-ai/ggate-python.git@v0.9.0"
 ```
 
 The core package has no dependencies. Framework adapters import the framework you already use;
@@ -121,8 +121,8 @@ When you scan a tool result yourself, pass the call's arguments as `input=`:
 `ggate.scan_tool_result("jira_get_issue", output, kind="mcp", server="jira", input={"issue_key": "OPS-12"})`.
 The Console uses them to name the record the result came from (a GitHub issue, a Jira ticket) in the
 Data Authority Graph and the event drawer. Only the top-level string and number arguments are sent.
-The LangChain, CrewAI and OpenAI Chat Completions adapters, ModelGuard and the AgentCore Gateway
-interceptor pass them for you.
+The LangChain, CrewAI, Semantic Kernel and OpenAI Chat Completions adapters, ModelGuard and the
+AgentCore Gateway interceptor pass them for you.
 
 ### Naming your agent
 
@@ -250,7 +250,7 @@ tool-result scans). Queued calls return an immediate local pass with `document_i
 
 Async applications have `await`-able twins of every scan call (`scan_prompt_async`,
 `scan_response_async`, `scan_tool_call_async`, `scan_tool_result_async`, `scan_file_async`,
-`scan_shell_async`, and `scan_web_async`).
+`scan_download_async`, `scan_shell_async`, and `scan_web_async`).
 
 ### Scan coverage and file classification
 
@@ -266,13 +266,65 @@ and resolution provenance). An `unavailable` file-classification status is not a
 `pipeline_status`, `file_classification`, and topic `resolution` are dictionaries; the existing
 taxonomy and sensitivity fields remain dataclasses.
 
+### Package checks and downloaded files
+
+The Console can look up the packages an agent installs, or adds to a dependency file or a Dockerfile, in
+a vulnerability database, and scan the files an agent downloads for malware. Both need Console 0.9.0 or
+later, and both are off until an administrator turns on their policies in the Console. An older Console
+records the same events without these checks.
+
+Packages are found in the command of `scan_shell`, in the text of a file given to
+`scan_file(path, action="write", content=text)`, and in the arguments of a tool call. When
+`input_summary` is not the arguments themselves, pass them as `input=`, a mapping or its JSON text:
+
+```python
+decision = ggate.scan_tool_call("run_command", input_summary="Install the parser", input=arguments, enforce=True)
+output = run_command(**arguments)
+if decision.agent_notice:
+    output += "\n\n" + decision.agent_notice  # the model reads it with the result
+```
+
+The SDK sends only the command, or the path and the text of a file, from `input`, and nothing when the
+call has neither or when they are longer than 1 MiB. The Console reads them for the check and does not
+store them.
+
+`decision.agent_notice` is text for the agent. It is set when a package or a downloaded file alone
+decided the verdict:
+
+- `warn`: nothing is stopped. The agent reads the notice and decides what to do.
+- `block`: the action must not run, and the agent has to ask the user. `GgateBlockedError` has the
+  notice as its message.
+- A policy that only monitors gives `pass` and no notice.
+
+Scan a file the agent downloaded before it is opened or run, by its path or its bytes:
+
+```python
+ggate.scan_download("/tmp/setup.sh", url="https://example.com/setup.sh", enforce=True)
+ggate.scan_download(url="https://example.com/setup.sh", content=response.content, enforce=True)
+```
+
+- The first 16 MiB are sent, with the size and SHA-256 of the whole file. The Console does not store
+  the file.
+- The file is sent even when `GGATE_CAPTURE_FILE_TEXT` is off, because the call asks for this file to be
+  scanned. `GGATE_REDACT` masks secrets in the URL, not in the file.
+- A download scan waits up to 30 seconds, or `GGATE_TIMEOUT_MS` if that is longer.
+- If the path cannot be read, the SDK logs a warning and records the event; the file is not scanned.
+
+These add the notice of a warning to the tool result the model reads, in sync mode: the Semantic Kernel
+and CrewAI adapters, ModelGuard with the model-client hooks, and the AgentCore Gateway interceptor. The
+OpenAI Chat Completions adapter adds the notice of the last tool result in a request; it does not scan
+the model's tool calls. Semantic Kernel results that are not text are left as they are.
+LangChain callbacks cannot change a tool's result. With LangChain, and in your own code, read
+`decision.agent_notice` from a scan you make yourself, as in the example above.
+
 ## Latency and failure semantics
 
 Transport failures fail open; missing agent identity and explicit block enforcement can still raise errors:
 
 - **Sync mode** blocks prompt, tool-call, file, shell, and web scans until the verdict. `GGATE_TIMEOUT_MS` (default 4000) applies to each HTTP request
   (Python uses a socket-operation timeout), not a whole-scan deadline. Token exchange, refresh,
-  and retries can add to the total time. Raise it for attachments that need extraction or OCR. Responses and tool results are
+  and retries can add to the total time. Raise it for attachments that need extraction or OCR. A scan that carries a
+  downloaded file uses at least 30 seconds. Responses and tool results are
   queued by default; pass `wait=True` to receive classification, or `enforce=True` for a
   block-capable tool-result boundary.
 - **Async mode** (`ggate.init(mode="async")`) queues preflight scans and returns an immediate local
@@ -315,7 +367,7 @@ that machine's other collectors. Environment variables:
 | `GGATE_CONSOLE_URL` | Console base URL override, e.g. `https://godel-gate.example.com` | config `api_url` |
 | `GGATE_API_KEY` | Legacy environment fallback for the Console IAM API key | config `api_key` first |
 | `GGATE_CONSOLE_CA_CERT` | PEM CA used to verify a private-CA Console | system trust |
-| `GGATE_TIMEOUT_MS` | per-request timeout (Python: socket-operation timeout) | 4000 |
+| `GGATE_TIMEOUT_MS` | per-request timeout (Python: socket-operation timeout); at least 30 seconds for `scan_download` | 4000 |
 | `GGATE_DISABLED` | `1` disables the SDK entirely | off |
 | `GGATE_HOME` | where the device config is looked for | `~/.ggate` |
 | `GGATE_CONFIG` | device config.yaml path (identity defaults only) | `$GGATE_HOME/config.yaml` |

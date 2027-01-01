@@ -8,6 +8,7 @@ from typing import Any, Awaitable, Callable
 
 from ._common import called_model, textify
 from ..core.client import get_client
+from ..core.notice import append_text, new_notices, warn_notice
 
 
 def instrument(*, kernel=None, sdk_client=None, framework: str = "semantic-kernel", **metadata):
@@ -56,27 +57,30 @@ class SemanticKernelMonitor:
         # A prompt function is the model call itself (scanned by the render filter); only plugin
         # functions the model chose to call are tool calls.
         is_prompt = "Prompt" in type(function).__name__
+        args = dict(getattr(context, "arguments", None) or {})
+        call = None
         if not is_prompt:
-            args = getattr(context, "arguments", None)
-            await self.sdk.scan_tool_call_async(name, input_summary=textify(dict(args or {})), enforce=self.sdk.config.mode == "sync",
-                                                framework=self.framework, **self.metadata)
+            call = await self.sdk.scan_tool_call_async(name, input_summary=textify(args), input=args, enforce=self.sdk.config.mode == "sync",
+                                                       framework=self.framework, **self.metadata)
         await next(context)
         result = getattr(context, "result", None)
         value = getattr(result, "value", result)
-        if value is None:
-            return
 
         async def scan(text, completion):
             if is_prompt:
                 called = called_model(_selected_model, context) or called_model(_answering_model, completion)
-                await self.sdk.scan_response_async(text, enforce=self.sdk.config.mode == "sync", framework=self.framework, **{**self.metadata, **called})
-            else:
-                await self.sdk.scan_tool_result_async(name, text, enforce=self.sdk.config.mode == "sync", framework=self.framework, **self.metadata)
+                return await self.sdk.scan_response_async(text, enforce=self.sdk.config.mode == "sync", framework=self.framework, **{**self.metadata, **called})
+            return await self.sdk.scan_tool_result_async(name, text, input=args, enforce=self.sdk.config.mode == "sync", framework=self.framework, **self.metadata)
 
         if inspect.isasyncgen(value) or inspect.isgenerator(value):  # invoke_stream, invoke_prompt_stream
             result.value = _scan_at_end(value, scan)
-        else:
-            await scan(textify(value), value)
+            return
+        scanned = await scan(textify(value), value) if value is not None else None
+        # Only text can take the notice: the application may read any other value by its type.
+        if not is_prompt and hasattr(result, "value") and (value is None or isinstance(value, str)):
+            notice = new_notices(value or "", warn_notice(call), warn_notice(scanned))
+            if notice:
+                result.value = append_text(value, notice)
 
 
 async def _scan_at_end(stream, scan):

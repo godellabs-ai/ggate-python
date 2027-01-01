@@ -30,6 +30,9 @@ from .config import Config
 
 # Re-exchange this long before the access token expires.
 _TOKEN_SLACK_SECS = 60.0
+# A scan that carries a file waits at least this long: an upload of 16 MiB can take longer than the
+# default budget, and a timeout also starts the cooldown in which every other scan fails open.
+_DOWNLOAD_TIMEOUT_SECS = 30.0
 
 
 def _auth_failure(step: str, status: int) -> str:
@@ -69,6 +72,7 @@ def _partial_scan(body: str, event_id: str | None) -> Dict[str, Any] | None:
         "model_status": result.get("model_status") or {"state": "unknown"},
         "pipeline_status": result.get("pipeline_status"),
         "document_intelligence": result.get("document_intelligence"),
+        "agent_notice": result.get("agent_notice"),
     }
 
 
@@ -116,31 +120,33 @@ class ConsoleTransport:
         if op != "scan_text":
             raise GgateTransportError(f"op {op!r} is not supported by the console transport")
 
-        body = json.dumps(
-            {"event": request.get("event"), "redaction": request.get("redaction")},
-            separators=(",", ":"),
-            default=str,
-        ).encode("utf-8")
+        fields = {"event": request.get("event"), "redaction": request.get("redaction")}
+        # Read by the Console for this scan and not stored. Older Consoles ignore them.
+        fields.update({key: request[key] for key in ("tool_input", "downloads") if request.get(key)})
+        body = json.dumps(fields, separators=(",", ":"), default=str).encode("utf-8")
         event_id = (request.get("event") or {}).get("id")
+        timeout = self.config.timeout
+        if "downloads" in fields:
+            timeout = max(timeout, _DOWNLOAD_TIMEOUT_SECS)
         token = self._token()
         try:
-            return self._scan(body, token, event_id)
+            return self._scan(body, token, event_id, timeout)
         except GgateTransportError as exc:
             message = str(exc)
             if any(f"HTTP {status}" in message for status in (502, 503, 504)):
                 # Re-scanning the same event id is safe; tolerate one transient proxy restart.
-                return self._scan(body, token, event_id)
+                return self._scan(body, token, event_id, timeout)
             if "HTTP 401" not in message:
                 raise
             # Token expired server-side (or was revoked): refresh the pair and retry once.
             with self._lock:
                 self._access_token = None
-            return self._scan(body, self._token(), event_id)
+            return self._scan(body, self._token(), event_id, timeout)
 
     async def request_async(self, request: Dict[str, Any]) -> Dict[str, Any]:
         return await asyncio.to_thread(self.request, request)
 
-    def _scan(self, body: bytes, token: str, event_id: str | None) -> Dict[str, Any]:
+    def _scan(self, body: bytes, token: str, event_id: str | None, timeout: float) -> Dict[str, Any]:
         http_request = urllib.request.Request(
             f"{self._base_url}/api/v1/scan",
             data=body,
@@ -151,7 +157,7 @@ class ConsoleTransport:
             },
         )
         try:
-            with self._urlopen(http_request) as response:
+            with self._urlopen(http_request, timeout) as response:
                 return json.loads(response.read())
         except urllib.error.HTTPError as exc:
             with exc:
@@ -230,13 +236,13 @@ class ConsoleTransport:
         self._token_expires_at = time.monotonic() + float(data.get("expires_in") or 3600)
         return self._access_token
 
-    def _urlopen(self, request):
+    def _urlopen(self, request, timeout: float | None = None):
         # urllib's default "Python-urllib/x.y" is rejected by common edge bot filters (Cloudflare
         # error 1010), which made every scan fail open; identify as the SDK instead.
         if not request.has_header("User-agent"):
             from .event import SDK_VERSION
             request.add_header("User-Agent", f"ggate-python-sdk/{SDK_VERSION}")
-        kwargs = {"timeout": self.config.timeout}
+        kwargs = {"timeout": timeout or self.config.timeout}
         if self._ssl_context is not None:
             kwargs["context"] = self._ssl_context
         return urllib.request.urlopen(request, **kwargs)

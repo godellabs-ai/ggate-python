@@ -9,6 +9,7 @@ from typing import Any, Iterable, List
 
 from ._common import _MEDIA_BLOCKS, extract_attachments_from_value, latest_assistant_text, latest_user_message, message_role
 from ..core.client import get_client
+from ..core.notice import append_text, new_notices, warn_notice
 
 
 def instrument(*, client=None, **kwargs):
@@ -73,7 +74,7 @@ class _ModelCallWrapper:
         meta = {"framework": self._framework, "provider": "openai", "model": model, **_call_meta(kwargs)}
         if inspect.iscoroutinefunction(original):
             return self._call_async(original, request, meta, args, kwargs)
-        _scan_turn(self._sdk, request, meta)
+        kwargs = _with_notice(kwargs, _scan_turn(self._sdk, request, meta))
         result = original(*args, **kwargs)
         if inspect.isawaitable(result):
             return _await_and_scan(result, self._sdk, meta)
@@ -83,7 +84,7 @@ class _ModelCallWrapper:
         return result
 
     async def _call_async(self, original, request, meta, args, kwargs):
-        await asyncio.to_thread(_scan_turn, self._sdk, request, meta)
+        kwargs = _with_notice(kwargs, await asyncio.to_thread(_scan_turn, self._sdk, request, meta))
         result = await original(*args, **kwargs)
         if _is_stream(result):
             return _Stream(result, lambda text: _scan_answer(self._sdk, text, {}, meta))
@@ -100,8 +101,8 @@ class _ModelCallWrapper:
         # A stream manager delivers its text directly to the caller: the prompt is gated, the answer
         # is not seen. Use create(stream=True) to record it.
         request, model = self._request(args, kwargs)
-        _scan_turn(self._sdk, request, {"framework": self._framework, "provider": "openai", "model": model, **_call_meta(kwargs)})
-        return self._target.stream(*args, **kwargs)
+        notice = _scan_turn(self._sdk, request, {"framework": self._framework, "provider": "openai", "model": model, **_call_meta(kwargs)})
+        return self._target.stream(*args, **_with_notice(kwargs, notice))
 
 
 class _CompletionsWrapper(_ModelCallWrapper):
@@ -123,8 +124,11 @@ def _call_meta(kwargs) -> dict:
     return {"session_id": str(session_id)} if session_id else {}
 
 
-def _scan_turn(sdk, request, meta) -> None:
-    """Scan what this model call adds to the conversation: a new user turn or a tool result."""
+def _scan_turn(sdk, request, meta) -> str:
+    """Scan what this model call adds to the conversation: a new user turn or a tool result.
+
+    Returns what the model has to read beside that tool result, or "".
+    """
     enforce = sdk.config.mode == "sync"
     if isinstance(request, (list, tuple)) and request and message_role(request[-1]) in {"tool", "function"}:
         last = request[-1]
@@ -133,22 +137,33 @@ def _scan_turn(sdk, request, meta) -> None:
         function = _get(_tool_call_of(request, call_id), "function")
         tool = str(_get(last, "name") or _get(function, "name") or call_id or "tool")
         scan_meta = {k: v for k, v in meta.items() if k != "model"}
-        sdk.scan_tool_result(
+        text = _input_to_text(_get(last, "content"))
+        decision = sdk.scan_tool_result(
             tool,
-            _input_to_text(_get(last, "content")),
+            text,
             input=_get(function, "arguments"),
             call_id=str(call_id) if call_id else None,
             enforce=enforce,
             **scan_meta,
         )
-        return
+        return new_notices(text, warn_notice(decision))
     latest = latest_user_message(request)
     if latest is None:
-        return
+        return ""
     text = _input_to_text(_get(latest, "content")) if isinstance(latest, dict) or hasattr(latest, "content") else _input_to_text(latest)
     attachments = extract_attachments_from_value(latest)
     if text or attachments:
         sdk.scan_prompt(text, attachments=attachments, enforce=enforce, **meta)
+    return ""
+
+
+def _with_notice(kwargs, notice: str) -> dict:
+    """The call's arguments with ``notice`` after the newest tool result. The app's own messages stay as they are."""
+    messages = kwargs.get("messages")
+    if not notice or not messages or not isinstance(messages[-1], dict):
+        return kwargs
+    last = {**messages[-1], "content": append_text(messages[-1].get("content"), notice, {"type": "text", "text": notice})}
+    return {**kwargs, "messages": [*messages[:-1], last]}
 
 
 def _scan_answer(sdk, text, reasoning, meta) -> None:

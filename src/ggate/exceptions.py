@@ -21,11 +21,15 @@ class GgateConsoleUnreachableError(GgateTransportError):
 
 
 class GgateBlockedError(GgateError):
-    """Raised by enforcing adapters on a block verdict."""
+    """Raised by enforcing adapters on a block verdict.
+
+    Frameworks often hand an error's text to the model, so a block about a package or a downloaded
+    file carries the Console's notice for the agent instead of the decision's message.
+    """
 
     def __init__(self, decision):
         self.decision = decision
-        super().__init__(decision.message)
+        super().__init__(decision.agent_notice or decision.message)
 
 
 class GgateAgentContainedError(GgateBlockedError):

@@ -119,7 +119,7 @@ class _FailingTransport(ConsoleTransport):
         self._token_expires_at = float("inf")
         self.failure = failure
 
-    def _urlopen(self, request):
+    def _urlopen(self, request, timeout=None):
         raise self.failure()
 
 
@@ -138,13 +138,15 @@ class TransportClassificationTests(unittest.TestCase):
             for verdict in ("block", "warn", "pass"):
                 reply = {"event_id": "this-event", "policy_resolved": True,
                          "decision": {"verdict": verdict, "message": "policy", "fail_open": False},
-                         "model_status": {"state": "partial", "attempted": 2, "completed": 1}}
+                         "model_status": {"state": "partial", "attempted": 2, "completed": 1},
+                         "agent_notice": "tell the agent"}
                 transport = _FailingTransport(http_error(status, json.dumps(reply)))
                 decision = Decision.from_response(transport.request(event))
                 self.assertEqual(decision.verdict, verdict)
                 self.assertEqual(decision.blocked, verdict == "block")
                 self.assertEqual(decision.fail_open, verdict != "block")
                 self.assertEqual(decision.to_json()["model_status"], reply["model_status"])
+                self.assertEqual(decision.agent_notice, reply["agent_notice"])
                 for change in ({"event_id": "other"}, {"policy_resolved": False}, {"decision": {"verdict": verdict}}):
                     invalid = _FailingTransport(http_error(status, json.dumps({**reply, **change})))
                     with self.assertRaises(GgateTransportError):
