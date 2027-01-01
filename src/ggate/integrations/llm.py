@@ -25,10 +25,6 @@ remembers it for a few minutes. Seen again on another path (the AgentCore Gatewa
 in the model's answer and again in the MCP ``tools/call``, and a result in the MCP response and
 again in the next model request), it keeps its first verdict and is not recorded a second time.
 
-A warning about a package or a downloaded file is for the model to act on. The guard adds the Console's
-notice to the tool result the model reads next: the notice of the call, kept until the request that
-carries its result, and the notice of the result itself.
-
 Supported formats:
 
 ``openai.chat``         OpenAI and Azure OpenAI Chat Completions (``/v1/chat/completions``)
@@ -52,7 +48,6 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 from ..core.event import Stamp, stamp
-from ..core.notice import append_text, new_notices, warn_notice
 from ..exceptions import GgateAgentContainedError, GgateBlockedError
 
 logger = logging.getLogger("ggate.integrations")
@@ -70,7 +65,6 @@ _MAX_DEFINITIONS = 4096
 #: How long a checked tool call or result waits to be seen again on another path.
 _STEP_TTL_S = 300.0
 _MAX_STEPS = 4096
-_MAX_CALL_NOTICES = 4096
 
 
 # --------------------------------------------------------------------------------------------
@@ -232,10 +226,6 @@ class _Codec:
     def withhold(self, body: Dict[str, Any], result: ToolResult, notice: str) -> None:
         raise NotImplementedError
 
-    def annotate(self, body: Dict[str, Any], result: ToolResult, notice: str) -> None:
-        """Add the notice after what the tool returned."""
-        raise NotImplementedError
-
     def _tool_entries(self, body: Dict[str, Any]) -> List[Tuple[str, Dict[str, Any], Any]]:
         """``(name, holder, schema)`` per offered tool; ``holder["description"]`` is what the model reads."""
         return []
@@ -348,10 +338,6 @@ class _OpenAIChat(_Codec):
     def withhold(self, body, result, notice):
         _, index = result.ref
         body["messages"][index]["content"] = notice
-
-    def annotate(self, body, result, notice):
-        message = body["messages"][result.ref[1]]
-        message["content"] = append_text(message.get("content"), notice, {"type": "text", "text": notice})
 
     def _tool_entries(self, body):
         entries = []
@@ -502,10 +488,6 @@ class _OpenAIResponses(_Codec):
     def withhold(self, body, result, notice):
         _, index = result.ref
         body["input"][index]["output"] = notice
-
-    def annotate(self, body, result, notice):
-        item = body["input"][result.ref[1]]
-        item["output"] = append_text(item.get("output"), notice, {"type": "input_text", "text": notice})
 
     def _tool_entries(self, body):
         # Hosted tools (mcp, web_search, ...) carry no description for the model to read here.
@@ -691,11 +673,6 @@ class _AnthropicMessages(_Codec):
         block["content"] = notice
         block["is_error"] = True
 
-    def annotate(self, body, result, notice):
-        _, index, position = result.ref
-        block = body["messages"][index]["content"][position]
-        block["content"] = append_text(block.get("content"), notice, {"type": "text", "text": notice})
-
     def _tool_entries(self, body):
         # Server tools (web_search_..., bash_..., ...) have no description or schema of their own.
         return [
@@ -841,11 +818,6 @@ class _BedrockConverse(_Codec):
         tool_result["content"] = [{"text": notice}]
         tool_result["status"] = "error"
 
-    def annotate(self, body, result, notice):
-        _, index, position = result.ref
-        tool_result = body["messages"][index]["content"][position]["toolResult"]
-        tool_result["content"] = [*(tool_result.get("content") or []), {"text": notice}]
-
     def _tool_entries(self, body):
         entries = []
         for tool in ((body.get("toolConfig") or {}).get("tools")) or []:
@@ -965,17 +937,14 @@ class Verdict:
     """What to do with one request or response."""
 
     blocked: bool = False
-    #: Why, from the Console, when anything was blocked, withheld or given a notice.
+    #: Why, from the Console, when anything was blocked or withheld.
     reason: Optional[str] = None
-    #: The body to forward instead of the original: withheld tool results, results with a notice added, or
-    #: dropped tool calls.
+    #: The body to forward instead of the original: withheld tool results or dropped tool calls.
     body: Optional[Dict[str, Any]] = None
     #: Event decisions, for logging and tests.
     decisions: List[Tuple[str, Any]] = field(default_factory=list)
-    #: On a changed request: how many tool results were withheld, how many got a notice added, and which
-    #: tools were quarantined.
+    #: On a changed request: how many tool results were withheld, and which tools were quarantined.
     withheld_results: int = 0
-    noticed_results: int = 0
     quarantined_tools: List[str] = field(default_factory=list)
 
     @property
@@ -987,8 +956,6 @@ class Verdict:
         parts = []
         if self.withheld_results:
             parts.append(f"withheld {self.withheld_results} tool result{'s' if self.withheld_results > 1 else ''}")
-        if self.noticed_results:
-            parts.append(f"added a notice to {self.noticed_results} tool result{'s' if self.noticed_results > 1 else ''}")
         if self.quarantined_tools:
             parts.append("quarantined tool " + ", ".join(self.quarantined_tools))
         return "; ".join(parts) or "changed"
@@ -1016,14 +983,6 @@ def _result_keys(session_id: Optional[str], call_id: Optional[str], text: str) -
     if text.strip():
         keys.append(("result", session_id, "text", hashlib.sha256(text.encode("utf-8")).hexdigest()))
     return keys
-
-
-def _notice_key(meta: Dict[str, Any], call_id: Optional[str], name: str, arguments: Any) -> Optional[Tuple[Any, ...]]:
-    # The call itself is part of the key, because some providers number the calls of every answer from zero.
-    conversation = meta.get("session_id") or meta.get("conversation_id")
-    if not conversation or not call_id:
-        return None
-    return conversation, call_id, name, hashlib.sha256(_canonical_arguments(arguments).encode("utf-8", "replace")).hexdigest()
 
 
 @dataclass(eq=False)
@@ -1110,15 +1069,13 @@ class ModelGuard:
         self._lock = threading.Lock()
         # Tool calls from model answers and results on their way to the agent, by session.
         self._steps = _Steps()
-        # Notices on tool calls the model made, until a request carries the call's result.
-        self._call_notices: "OrderedDict[Tuple[Any, ...], str]" = OrderedDict()
 
     # -- one scan ---------------------------------------------------------------------------
 
     def _reason(self, decision: Any) -> Optional[str]:
         """The block reason a decision gives, or ``None`` when it allows."""
         if decision.blocked:
-            return decision.agent_notice or decision.message or "blocked by policy"
+            return decision.message or "blocked by policy"
         if decision.fail_open and self.fail_closed:
             return "Gödel Gate could not check this content"
         return None
@@ -1169,23 +1126,6 @@ class ModelGuard:
         in the agent's next model request keeps this verdict instead of being recorded again."""
         if self._answered(decision):
             self._steps.put(_result_keys(session_id, call_id, text), decision)
-
-    # -- notices on tool calls --------------------------------------------------------------
-
-    def _keep_call_notice(self, meta: Dict[str, Any], call: ToolCall, decision: Any) -> None:
-        notice, key = warn_notice(decision), _notice_key(meta, call.call_id, call.name, call.arguments)
-        if notice and key:
-            with self._lock:
-                self._call_notices[key] = notice
-                while len(self._call_notices) > _MAX_CALL_NOTICES:
-                    self._call_notices.popitem(last=False)
-
-    def _result_notice(self, meta: Dict[str, Any], result: ToolResult, decision: Any) -> str:
-        """What the model still has to read beside a result: the notices of its call and of itself. The
-        call's is kept, since an agent sends the same request again when a model call fails."""
-        with self._lock:
-            call_notice = self._call_notices.get(_notice_key(meta, result.call_id, result.name, result.arguments))
-        return new_notices(result.text, call_notice, warn_notice(decision))
 
     def _say(self, reason: str) -> str:
         return self.notice.format(reason=reason)
@@ -1271,8 +1211,8 @@ class ModelGuard:
         return self._steps.take(_result_keys(meta.get("session_id"), result.call_id, result.text))
 
     def check_request(self, fmt: str, body: Dict[str, Any], **metadata) -> Verdict:
-        """Scan a model request: the new prompt (blocks the call), tool results (withheld, or given the
-        notice of a warning) and tool definitions not seen recently (quarantined)."""
+        """Scan a model request: the new prompt (blocks the call), tool results (withheld) and
+        tool definitions not seen recently (quarantined)."""
         wire = codec(fmt)
         turn = wire.read_request(body)
         meta = _meta(turn.model, turn.conversation_key, metadata)
@@ -1319,22 +1259,17 @@ class ModelGuard:
             verdict.reason = prompt_reason
             return verdict
         scanned = iter(checks[1:] if prompt else checks)
-        checked = [(self._reason(decision), decision) if decision is not None else next(scanned) for decision in known]
-        withheld = [(result, reason) for result, (reason, _) in zip(results, checked) if reason]
-        allowed = [(result, self._result_notice(meta, result, decision)) for result, (reason, decision) in zip(results, checked) if not reason]
-        noticed = [(result, notice) for result, notice in allowed if notice]
-        if withheld or quarantine or noticed:
+        result_reasons = [self._reason(decision) if decision is not None else next(scanned)[0] for decision in known]
+        withheld = [(result, reason) for result, reason in zip(results, result_reasons) if reason]
+        if withheld or quarantine:
             changed = copy.deepcopy(body)
             for result, reason in withheld:
                 wire.withhold(changed, result, self._say(reason))
-            for result, notice in noticed:
-                wire.annotate(changed, result, notice)
             for name, reason in quarantine:
                 wire.quarantine_tool(changed, name, self._say(reason))
             verdict.body = changed
-            verdict.reason = (withheld or quarantine or noticed)[0][1]
+            verdict.reason = withheld[0][1] if withheld else quarantine[0][1]
             verdict.withheld_results = len(withheld)
-            verdict.noticed_results = len(noticed)
             verdict.quarantined_tools = [name for name, _ in quarantine]
         return verdict
 
@@ -1426,7 +1361,6 @@ class ModelGuard:
                     lambda call=call, call_stamp=call_stamp: self.client.scan_tool_call(
                         self.tool_name(call.name)[1],
                         input_summary=call.arguments,
-                        input=call.arguments,
                         server=self.tool_name(call.name)[0],
                         call_id=call.call_id,
                         stamp=call_stamp,
@@ -1454,7 +1388,6 @@ class ModelGuard:
         checks = self._parallel(jobs, verdict)
         # Remembered, so the same call on its way to the tool keeps this verdict and is recorded once.
         for call, (_, decision) in zip(calls, checks):
-            self._keep_call_notice(meta, call, decision)
             if self._answered(decision):
                 self._steps.put(_call_keys(meta.get("session_id"), call.name, call.arguments), (decision, call.call_id))
         reasons = [reason for reason, _ in checks]

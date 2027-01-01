@@ -154,8 +154,8 @@ class Decision:
     console_outage_action: Optional[str] = None
     console_outage_fallback: Optional[str] = None
     model_status: Optional[Dict[str, Any]] = None
-    #: What to tell the agent about a vulnerable package or a downloaded file. Set only when that alone
-    #: decided the verdict. After a ``warn`` the agent decides what to do; after a ``block`` it asks the user.
+    #: What to tell the agent about a file it downloaded. Set only when that alone decided the verdict.
+    #: After a ``warn`` the agent decides what to do; after a ``block`` it asks the user.
     agent_notice: Optional[str] = None
 
     @property

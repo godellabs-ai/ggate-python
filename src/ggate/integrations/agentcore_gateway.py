@@ -7,8 +7,7 @@ calls tools or models through the gateway is then checked by Gate:
 MCP targets (``/mcp``)
     ``tools/call`` arguments are scanned before the gateway runs the tool. A blocked call never
     reaches the target; the agent gets an MCP tool error naming the policy. The tool's result is
-    scanned before the agent sees it and replaced with the same kind of error when blocked. A warning
-    about a package or a download, on the call or on its result, is added to the result as text.
+    scanned before the agent sees it and replaced with the same kind of error when blocked.
     Each tool a ``tools/list`` answer offers is scanned (once per distinct description) before
     the agent sees it. A blocked tool is quarantined: its description becomes Gate's notice and
     calls to it are refused by this execution environment.
@@ -57,7 +56,6 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from ..core.client import Client
 from ..core.config import Config
-from ..core.notice import new_notices, warn_notice
 from . import llm
 
 logger = logging.getLogger("ggate.agentcore")
@@ -352,19 +350,17 @@ def _mcp(mcp: Dict[str, Any], context) -> Dict[str, Any]:
         decision, call["call_id"] = seen
         reason = guard._reason(decision)
     else:
-        reason, decision = guard._check(
+        reason = guard._decide(
             f"tool_call:{tool}",
             lambda: client.scan_tool_call(
                 tool,
                 input_summary=json.dumps(arguments, ensure_ascii=False, default=str),
-                input=arguments,
                 server=server,
                 enforce=False,
                 **meta,
             ),
             llm.Verdict(),
         )
-    call["notice"] = warn_notice(decision)
     if reason:
         logger.info("ggate blocked tool call %s: %s", full_name, reason)
         return {
@@ -413,50 +409,32 @@ def _mcp_response(request: Dict[str, Any], response: Dict[str, Any], context) ->
         arguments = remembered.get("arguments")
     # The model's id for this call, when the call matched one in its answer (JSON-RPC ids repeat
     # across connections, so only a remembered call to this same tool counts).
-    same_tool = bool(remembered) and (remembered["server"], remembered["tool"]) == (server, tool)
-    call_id = remembered.get("call_id") if same_tool else None
-    call_notice = remembered.get("notice") if same_tool and remembered.get("arguments") == arguments else None
+    call_id = remembered.get("call_id") if remembered and (remembered["server"], remembered["tool"]) == (server, tool) else None
     if result.get("isError") and any("Blocked by Gödel Gate" in (part.get("text") or "") for part in result.get("content") or []):
         return passthrough  # our own block reply
-    text = _result_text(result)
-    if not text.strip() and not call_notice:
+    text = llm._text_of(result.get("content"))
+    if result.get("structuredContent") is not None:
+        text = "\n".join(t for t in (text, json.dumps(result["structuredContent"], ensure_ascii=False, default=str)) if t)
+    if not text.strip():
         return passthrough
     client = _client(_agent_name(request))
     guard = _guard(client)
-    reason, decision = None, None
-    if text.strip():
-        reason, decision = guard._check(
-            f"tool_result:{tool}",
-            lambda: client.scan_tool_result(
-                tool, text, kind="mcp", server=server, call_id=call_id, input=arguments, wait=True, before_delivery=True, enforce=False, **meta
-            ),
-            llm.Verdict(),
-        )
-    notice = "" if reason else new_notices(text, call_notice, warn_notice(decision))
-    delivered = {**result, "content": [*(result.get("content") or []), {"type": "text", "text": notice}]} if notice else result
+    reason, decision = guard._check(
+        f"tool_result:{tool}",
+        lambda: client.scan_tool_result(
+            tool, text, kind="mcp", server=server, call_id=call_id, input=arguments, wait=True, before_delivery=True, enforce=False, **meta
+        ),
+        llm.Verdict(),
+    )
     # The agent hands this result to the model next: that request keeps this verdict.
-    guard.remember_tool_result(call_id, _result_text(delivered), decision, session_id=meta.get("session_id"))
+    guard.remember_tool_result(call_id, text, decision, session_id=meta.get("session_id"))
     if reason:
         logger.info("ggate withheld result of %s: %s", tool, reason)
         return {
             "interceptorOutputVersion": OUTPUT_VERSION,
             "mcp": {"transformedGatewayResponse": {"statusCode": 200, "body": _tool_error(body.get("id"), guard._say(reason))}},
         }
-    if notice:
-        logger.info("ggate added a notice to the result of %s: %s", tool, notice)
-        return {
-            "interceptorOutputVersion": OUTPUT_VERSION,
-            "mcp": {"transformedGatewayResponse": {"statusCode": status, "body": {**body, "result": delivered}}},
-        }
     return passthrough
-
-
-def _result_text(result: Dict[str, Any]) -> str:
-    """What an MCP tool returned, as text."""
-    parts = [llm._text_of(result.get("content"))]
-    if result.get("structuredContent") is not None:
-        parts.append(json.dumps(result["structuredContent"], ensure_ascii=False, default=str))
-    return "\n".join(part for part in parts if part)
 
 
 def _tools_list_response(request: Dict[str, Any], body: Dict[str, Any], status, context) -> Optional[Dict[str, Any]]:

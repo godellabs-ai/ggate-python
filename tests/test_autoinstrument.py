@@ -17,7 +17,6 @@ from ggate.integrations import llm
 from ggate import autoinstrument
 from ggate.autoinstrument import _runtime
 from test_model_guard import ScriptedTransport
-from test_package_and_download_checks import CALL_NOTICE, RESULT_NOTICE, Console as PackageConsole, client as package_client
 
 try:
     import httpx
@@ -108,20 +107,6 @@ class OpenAITests(Base):
             ],
         )
         self.assertIn("Blocked by Gödel Gate", self.requests[0]["messages"][2]["content"])
-
-    def test_a_notice_is_added_to_its_result_and_the_other_messages_are_sent_as_given(self):
-        _runtime._guard = llm.ModelGuard(package_client(PackageConsole()))
-        calls = [{"id": "c1", "type": "function", "function": {"name": "run", "arguments": '{"command":"npm i left-pad"}'}}]
-        client = self.client(chat_reply(None, calls))
-        prompt = {"role": "user", "content": "install it"}
-        answer = client.chat.completions.create(model="gpt-test", messages=[prompt])
-        history = [prompt, answer.choices[0].message, {"role": "tool", "tool_call_id": "c1", "content": "added right-pad"}]
-        client.chat.completions.create(model="gpt-test", messages=history)
-        sent = self.requests[1]["messages"]
-        self.assertEqual(sent[2]["content"], f"added right-pad\n\n{CALL_NOTICE}\n\n{RESULT_NOTICE}")
-        # The SDK's own message object went out, not a copy with every unset field as null.
-        self.assertEqual(sent[1], {"role": "assistant", "content": None, "tool_calls": calls})
-        self.assertEqual(history[2]["content"], "added right-pad")
 
     def test_async_stream_is_buffered_checked_and_replayed(self):
         sse = (

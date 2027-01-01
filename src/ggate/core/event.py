@@ -63,12 +63,6 @@ _TOOL_RESULT_KINDS = {"shell", "file_read", "web", "mcp", "other"}
 # The arguments a tool result carries: enough to name the record its call read, never a file body.
 _MAX_ARGUMENT_CHARS = 2048
 _MAX_ARGUMENTS = 32
-# The arguments the Console reads to find the packages a tool call brings in: a command, or a file's
-# path with its new text. It takes the first name of each that the call has.
-_COMMAND_ARGUMENTS = ("command", "commands", "cmd", "script", "shell_command")
-_PATH_ARGUMENTS = ("path", "file_path", "filePath", "filename", "file_name", "file")
-_CONTENT_ARGUMENTS = ("content", "contents", "file_text", "file_content", "text")
-_MAX_PACKAGE_ARGUMENT_CHARS = 1024 * 1024
 #: How much of a downloaded file is sent. Its size and SHA-256 are always those of the whole file.
 MAX_DOWNLOAD_BYTES = 16 * 1024 * 1024
 _TOKEN_USAGE_KEYS = ("input_tokens", "output_tokens", "cache_read_tokens", "cache_creation_tokens")
@@ -233,8 +227,11 @@ def _normalize_user(value: Any) -> Optional[str]:
     return value.strip() or None
 
 
-def _argument_mapping(value: Any) -> Optional[Mapping[str, Any]]:
-    """A tool call's arguments, given as a mapping or as its JSON text."""
+def call_arguments(value: Any) -> Optional[Dict[str, Any]]:
+    """The top-level string and number arguments of a tool call (a mapping, or its JSON text), sent
+    with its result so the Console can name the record the call read (``owner``/``repo``/
+    ``issue_number``, ``issueIdOrKey``) when the output does not. Long strings (file contents,
+    message bodies) and nested values stay on the call's own event."""
     if isinstance(value, bytes):
         value = value.decode("utf-8", "replace")
     if isinstance(value, str):
@@ -244,35 +241,7 @@ def _argument_mapping(value: Any) -> Optional[Mapping[str, Any]]:
             value = json.loads(value)
         except ValueError:
             return None
-    return value if isinstance(value, Mapping) else None
-
-
-def package_arguments(value: Any) -> Optional[Dict[str, Any]]:
-    """The arguments of a tool call (a mapping, or its JSON text) that can bring in packages: a command,
-    or a file's path with its new text. None for any other call, and above 1 MiB of text."""
-    given = _argument_mapping(value) or {}
-
-    def first(names, kinds) -> Dict[str, Any]:
-        return next(({name: given[name]} for name in names if isinstance(given.get(name), kinds)), {})
-
-    arguments = first(_COMMAND_ARGUMENTS, (str, list, tuple))
-    for name, command in arguments.items():
-        if not isinstance(command, str):  # several commands, or the words of one
-            arguments[name] = [item for item in command if isinstance(item, str)]
-    path, content = first(_PATH_ARGUMENTS, str), first(_CONTENT_ARGUMENTS, str)
-    if path and content:
-        arguments.update(path, **content)
-    size = sum(len(item) if isinstance(item, str) else sum(map(len, item)) for item in arguments.values())
-    return arguments if 0 < size <= _MAX_PACKAGE_ARGUMENT_CHARS else None
-
-
-def call_arguments(value: Any) -> Optional[Dict[str, Any]]:
-    """The top-level string and number arguments of a tool call (a mapping, or its JSON text), sent
-    with its result so the Console can name the record the call read (``owner``/``repo``/
-    ``issue_number``, ``issueIdOrKey``) when the output does not. Long strings (file contents,
-    message bodies) and nested values stay on the call's own event."""
-    value = _argument_mapping(value)
-    if value is None:
+    if not isinstance(value, Mapping):
         return None
     arguments: Dict[str, Any] = {}
     for key, item in value.items():
@@ -433,16 +402,6 @@ class RuntimeEventBuilder:
             str(path) if path is not None else name, action="write", content_len=size, **metadata
         )
         return event, redaction, downloads
-
-    def tool_input(self, input: Any, event: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-        """The arguments of a call to send beside its event: those that can bring in packages, unless the
-        event's ``input_summary`` already shows them."""
-        arguments = package_arguments(input)
-        if arguments is None:
-            return None
-        if self.config.redact:
-            arguments, _ = _redact_value(arguments)
-        return None if arguments == package_arguments(event["payload"].get("input_summary")) else arguments
 
     def tool_call(
         self,

@@ -121,8 +121,8 @@ When you scan a tool result yourself, pass the call's arguments as `input=`:
 `ggate.scan_tool_result("jira_get_issue", output, kind="mcp", server="jira", input={"issue_key": "OPS-12"})`.
 The Console uses them to name the record the result came from (a GitHub issue, a Jira ticket) in the
 Data Authority Graph and the event drawer. Only the top-level string and number arguments are sent.
-The LangChain, CrewAI, Semantic Kernel and OpenAI Chat Completions adapters, ModelGuard and the
-AgentCore Gateway interceptor pass them for you.
+The LangChain, CrewAI and OpenAI Chat Completions adapters, ModelGuard and the AgentCore Gateway
+interceptor pass them for you.
 
 ### Naming your agent
 
@@ -266,56 +266,33 @@ and resolution provenance). An `unavailable` file-classification status is not a
 `pipeline_status`, `file_classification`, and topic `resolution` are dictionaries; the existing
 taxonomy and sensitivity fields remain dataclasses.
 
-### Package checks and downloaded files
+### Downloaded files
 
-The Console can look up the packages an agent installs, or adds to a dependency file or a Dockerfile, in
-a vulnerability database, and scan the files an agent downloads for malware. Both need Console 0.9.0 or
-later, and both are off until an administrator turns on their policies in the Console. An older Console
-records the same events without these checks.
-
-Packages are found in the command of `scan_shell`, in the text of a file given to
-`scan_file(path, action="write", content=text)`, and in the arguments of a tool call. When
-`input_summary` is not the arguments themselves, pass them as `input=`, a mapping or its JSON text:
+The Console can scan the files an agent downloads for malware. This needs Console 0.9.0 or later, and it
+is off until an administrator turns on its policy in the Console. An older Console records the same
+events without the scan. No adapter does this by itself: call it where your application saves a
+download, before the file is opened or run, with the file's path or its bytes:
 
 ```python
-decision = ggate.scan_tool_call("run_command", input_summary="Install the parser", input=arguments, enforce=True)
-output = run_command(**arguments)
-if decision.agent_notice:
-    output += "\n\n" + decision.agent_notice  # the model reads it with the result
+decision = ggate.scan_download("/tmp/setup.sh", url="https://example.com/setup.sh", enforce=True)
+decision = ggate.scan_download(url="https://example.com/setup.sh", content=response.content, enforce=True)
 ```
 
-The SDK sends only the command, or the path and the text of a file, from `input`, and nothing when the
-call has neither or when they are longer than 1 MiB. The Console reads them for the check and does not
-store them.
+`decision.agent_notice` is text for the agent, set when the downloaded file alone decided the verdict:
 
-`decision.agent_notice` is text for the agent. It is set when a package or a downloaded file alone
-decided the verdict:
-
-- `warn`: nothing is stopped. The agent reads the notice and decides what to do.
-- `block`: the action must not run, and the agent has to ask the user. `GgateBlockedError` has the
+- `warn`: nothing is stopped. Add the notice to what the model reads next, and the agent decides what
+  to do.
+- `block`: the file must not be used, and the agent has to ask the user. `GgateBlockedError` has the
   notice as its message.
 - A policy that only monitors gives `pass` and no notice.
 
-Scan a file the agent downloaded before it is opened or run, by its path or its bytes:
+What is sent:
 
-```python
-ggate.scan_download("/tmp/setup.sh", url="https://example.com/setup.sh", enforce=True)
-ggate.scan_download(url="https://example.com/setup.sh", content=response.content, enforce=True)
-```
-
-- The first 16 MiB are sent, with the size and SHA-256 of the whole file. The Console does not store
-  the file.
+- The first 16 MiB, with the size and SHA-256 of the whole file. The Console does not store the file.
 - The file is sent even when `GGATE_CAPTURE_FILE_TEXT` is off, because the call asks for this file to be
   scanned. `GGATE_REDACT` masks secrets in the URL, not in the file.
 - A download scan waits up to 30 seconds, or `GGATE_TIMEOUT_MS` if that is longer.
 - If the path cannot be read, the SDK logs a warning and records the event; the file is not scanned.
-
-These add the notice of a warning to the tool result the model reads, in sync mode: the Semantic Kernel
-and CrewAI adapters, ModelGuard with the model-client hooks, and the AgentCore Gateway interceptor. The
-OpenAI Chat Completions adapter adds the notice of the last tool result in a request; it does not scan
-the model's tool calls. Semantic Kernel results that are not text are left as they are.
-LangChain callbacks cannot change a tool's result. With LangChain, and in your own code, read
-`decision.agent_notice` from a scan you make yourself, as in the example above.
 
 ## Latency and failure semantics
 

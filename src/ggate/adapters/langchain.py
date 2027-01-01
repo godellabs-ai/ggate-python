@@ -101,9 +101,9 @@ class GgateCallbackHandler(BaseCallbackHandler):
         meta = self._meta(kwargs)
         run = self._runs[str(kwargs.get("run_id") or "")]
         run["tool"] = tool
-        # The parsed arguments when LangChain passes them, else the raw input: sent with the result too.
+        # The parsed arguments when LangChain passes them, else the raw input: sent with the result.
         run["input"] = kwargs.get("inputs") or input_str
-        self.sdk.scan_tool_call(tool, input_summary=input_str, input=run["input"], enforce=self._enforce, framework=self.framework, **meta)
+        self.sdk.scan_tool_call(tool, input_summary=input_str, enforce=self._enforce, framework=self.framework, **meta)
 
     def on_tool_end(self, output, **kwargs):
         meta = self._meta(kwargs)

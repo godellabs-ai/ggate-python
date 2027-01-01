@@ -121,8 +121,9 @@ class ConsoleTransport:
             raise GgateTransportError(f"op {op!r} is not supported by the console transport")
 
         fields = {"event": request.get("event"), "redaction": request.get("redaction")}
-        # Read by the Console for this scan and not stored. Older Consoles ignore them.
-        fields.update({key: request[key] for key in ("tool_input", "downloads") if request.get(key)})
+        if request.get("downloads"):
+            # Read by the Console for this scan and not stored. Older Consoles ignore them.
+            fields["downloads"] = request["downloads"]
         body = json.dumps(fields, separators=(",", ":"), default=str).encode("utf-8")
         event_id = (request.get("event") or {}).get("id")
         timeout = self.config.timeout
